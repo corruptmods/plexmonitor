@@ -385,6 +385,10 @@ channel, set `stream_cards.channel_id` in `data/config.json`.
   search). The bot needs to reach coverartarchive.org for that.
 - `"off"`: no artwork.
 
+A title with no poster anywhere gets a placeholder, loaded from this repo by
+its address. Set `stream_cards.placeholder_url` to a picture of your own (2:3),
+or to `""` for none.
+
 Music cards show the track as "Artist – Track", the album under it (with an
 `album` icon you can change under `emoji`), and the audio format.
 
@@ -425,6 +429,25 @@ rebuild, since `data/` is a bind mount. The exceptions, which need a restart
 (`docker compose restart`): the `downloads` section, `webhook.port`, and the
 `stream_cards.channel_id` channel. A section that isn't a JSON object is
 ignored with a warning in the log, and its defaults are used.
+
+### `look`
+
+| Value | Look |
+|---|---|
+| `modern` *(default)* | Smooth coloured bars, the bot's own icons, compact stream cards, numbers without boxes |
+| `classic` | The look before 1.3.0 |
+
+The modern look draws with emoji the bot itself owns. It uploads them once
+(about thirty small pictures, slowly, in the background), then only uses them:
+moving a bar is a text edit, with nothing attached. You can see them in the
+[Developer Portal](https://discord.com/developers/applications) under your
+app's **Emojis**. If one is deleted there, restart the bot and it's put back.
+
+It decides its own layout. Only `classic` uses these: `field_style`,
+`section_titles`, `field_layout`, `stat_columns`, `stats_style`,
+`label_emoji_position`, `progress_bar`, and in `stream_cards` everything about
+the bar, the anchor image and `percent_position`. Custom emoji you set for
+`online`, `offline`, `playing` or `paused` are used in both.
 
 ### Section headings
 
@@ -501,7 +524,8 @@ may get. Raise it for denser lines if everyone uses Discord on a desktop.
 
 ## 3. Progress bars
 
-Everything about the bar lives in `data/config.json`:
+This is about the `classic` look (`modern` draws its own). Everything about the
+bar lives in `data/config.json`:
 
 ```json
 "progress_bar": {

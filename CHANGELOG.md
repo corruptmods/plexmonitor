@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.3.0
+
+A new look.
+
+- **Smooth, coloured progress bars** and one matching set of icons, drawn with
+  the bot's own emoji. It uploads those once, in the first minute or so after
+  the update; until then the bars look like before. Nothing is ever attached
+  to a message, and messages are edited no more often than they were.
+- **Compact stream cards**: title, who's watching, bar, time, and how it's
+  playing.
+- **The dashboard** shows its numbers without boxes.
+- **Every card is the same width**, whatever its artwork, or without any.
+- **Prefer the old look?** Set `"look": "classic"` in `data/config.json`. It
+  applies on the next refresh, with all its options as you left them.
+
+Posters.
+
+- A title whose ID in Plex has been removed from TMDB is now looked up by its
+  name, instead of having no poster.
+- Titles Plex tells apart by country, like "Title (US)", are found too.
+- Two films of the same name no longer show each other's poster.
+- A title with no poster anywhere gets a placeholder
+  (`stream_cards.placeholder_url`; `""` for none).
+
+Also: names from players, users and libraries are always shown as plain text on
+one line.
+
 ## 1.2.2
 
 - **Report a problem covers music** (with Seerr AI's music on): the panel's

@@ -46,10 +46,11 @@ from util.formatting import (
     format_duration, format_duration_long, format_hms,
 )
 from util import arr as arrapi
+from util import botemoji
 from util import cardimage
 from util import coverart
 from util import textwidth
-from util.seerr import summarize as seerr_summarize
+from util.seerr import SeerrError, summarize as seerr_summarize
 from util.kuma import KumaClient
 from util.uptimerobot import UptimeRobotClient
 from util.kuma_history import SOCKETIO_AVAILABLE, KumaHistoryClient
@@ -62,7 +63,7 @@ logger = logging.getLogger("plexmonitor.dashboard")
 
 # Bumped on every code change. Shown in the embed footer and logged at
 # startup, so "is my new code actually running?" is answered by looking.
-BUILD = "v1.2.2"
+BUILD = "v1.3.0"
 # Longest the bot's status goes without being re-sent (see _sync_presence).
 PRESENCE_REFRESH = 15 * 60.0
 # Shortest gap between two status changes.
@@ -84,8 +85,29 @@ def _same_title(ours: Any, theirs: Any) -> bool:
         return False
     if a == b or a.removeprefix("the") == b.removeprefix("the"):
         return True
-    head = str(ours or "").split(":", 1)[0]
-    return ":" in str(ours or "") and norm(head) == b
+    return any(norm(cut) == b for cut in _title_cuts(ours))
+
+
+# "Glasswing (US)": Plex's way to tell two titles of one name apart.
+_COUNTRY = _re.compile(r"\s*\((?:US|UK|AU|CA|NZ|IE)\)\s*$", _re.I)
+
+
+def _title_cuts(title: Any) -> List[str]:
+    """Shorter names a title may be known by elsewhere: without a country
+    after it, and without what follows a colon."""
+    text = str(title or "").strip()
+    bare = _COUNTRY.sub("", text)
+    cuts = [bare, bare.split(":", 1)[0].strip() if ":" in bare else ""]
+    return [cut for cut in dict.fromkeys(cuts) if cut and cut != text]
+
+
+def _near_year(ours: Any, theirs: Any) -> bool:
+    """Whether two release years can be one film's: within a year of each
+    other (festival or home release against cinemas), or one unknown."""
+    a, b = str(ours or ""), str(theirs or "")
+    if not (a.isdigit() and b.isdigit()):
+        return True
+    return abs(int(a) - int(b)) <= 1
 
 
 def md(text: Any) -> str:
@@ -184,6 +206,27 @@ NBSP_PX = 4.45          # U+00A0 at 16px, from the width table
 THUMB_BOX_PX = 80.0
 SQUARE_ART_EXTRA_PX = THUMB_BOX_PX - THUMB_BOX_PX * 2 / 3
 GLYPH_SEGMENT_PX = 14.0
+# The modern look's stream cards, in the pixels Discord draws. Embed text is
+# 14px and an emoji 1.375 times that. A card is as wide as its bar line plus
+# its art, so the bar line ends in invisible padding that makes up for art
+# that is narrower than a square album cover, or missing: every card comes out
+# the same width with the same bar.
+BAR_TILES = 14
+TILE_PX = 14 * 1.375
+PAD_PX = 3.7                    # a no-break space at 14px
+THUMB_MARGIN_PX = 16.0
+DOWNLOAD_TILES = 10
+# util/textwidth.py measures text at 16px.
+MEASURED_AT = 16 / 14
+SMALL_PX = 13 * MEASURED_AT     # "-# " text, in the same measure
+# Not a space, but draws nothing. A line of only emoji is drawn with bigger
+# ones by some clients, and a line's trailing spaces are dropped; this ends
+# the line with something that is neither.
+BLANK = "\u2800"
+# Stands in for a poster nobody has. Loaded by its address like any poster,
+# so it's never uploaded with a message.
+NO_POSTER_URL = ("https://raw.githubusercontent.com/corruptmods/plexmonitor/"
+                 "main/assets/no_poster.png")
 # The state and delivery emoji that prefix a headline.
 HEADLINE_BADGE_PX = 44.0
 # How long a signed CDN url may be reused in an embed before it is
@@ -737,6 +780,11 @@ class Dashboard(commands.Cog):
         # Fire-and-forget poster work, cancelled on unload so nothing
         # reopens a client session after it was closed.
         self._side_tasks: set = set()
+        # The bot's own emoji, for the modern look (util/botemoji.py).
+        self.bot_emoji = botemoji.BotEmoji()
+        self._emoji_started = False
+        # Draw bars with ordinary characters for this render (_compose).
+        self._plain_bars = False
         self._card_sessions: List[Dict[str, Any]] = []
         self._attachment_urls: Dict[str, str] = {}
         # Bundled Plex-style icon for the dashboard thumbnail. Shipped as an
@@ -812,6 +860,16 @@ class Dashboard(commands.Cog):
         emoji or style edit takes effect on the next refresh instead of
         waiting for a container restart.
         """
+        # "modern": smooth coloured bars and the bot's own icons, compact
+        # stream cards, stats without boxes. It decides the layout itself, so
+        # the options that arrange the older look don't apply to it.
+        # "classic": the look before 1.3.0, with every option it had.
+        look = str(self.config.get("look", "modern")).lower()
+        if look not in ("modern", "classic"):
+            logger.warning("look %r is not 'modern' or 'classic' -- using "
+                           "'modern'", look)
+            look = "modern"
+        self._modern = look == "modern"
         self.bar = ProgressBar(self.config.get("progress_bar"))
         # Transcoding streams may draw with their own style, so the bar can
         # carry the same amber the card border and the legend already use.
@@ -1143,7 +1201,9 @@ class Dashboard(commands.Cog):
         ) and not self.config.get("dashboard", {}).get("icon_url")
 
         cards = self.config.get("stream_cards", {})
-        self._bar_images = bool(cards.get("bar_image", False)) and cardimage.AVAILABLE
+        # The modern look attaches no pictures of its own.
+        self._bar_images = (bool(cards.get("bar_image", False))
+                            and cardimage.AVAILABLE and not self._modern)
         # The dashboard's full-width colour strip. One file, re-uploaded only
         # when Plex flips online/offline -- so it is independent of the card
         # bars and stays on even when those are text.
@@ -1157,7 +1217,13 @@ class Dashboard(commands.Cog):
         # The bytes never change, so it uploads once and is then adopted by
         # URL for the life of the message.
         self._card_anchor = bool(
-            cards.get("card_anchor", True)) and cardimage.AVAILABLE
+            cards.get("card_anchor", True)) and cardimage.AVAILABLE \
+            and not self._modern
+        # Shown on a card whose title has no poster anywhere. "" shows none.
+        placeholder = cards.get("placeholder_url", NO_POSTER_URL)
+        self._placeholder_url = (
+            placeholder if isinstance(placeholder, str)
+            and placeholder.startswith(("https://", "http://")) else "")
         # What to draw in the anchor. Discord reserves a margin above every
         # embed image, so the anchor costs that space whatever is in it --
         # the only real choice is whether the space is filled.
@@ -1417,6 +1483,13 @@ class Dashboard(commands.Cog):
             # it on, bandwidth is its own full row of three again).
             "live_row": bool(panels.get("live_row", True)),
         }
+
+        if self._modern:
+            self.stats_style = "fields"
+            self.stats_in_author = False
+            self.section_titles = self.section_divider = False
+            self._compact = self._tight = False
+            self._stat_columns = 3
 
     def _maybe_reload_config(self) -> None:
         """Hot-reload config.json if it changed since the last tick."""
@@ -1935,8 +2008,35 @@ class Dashboard(commands.Cog):
     def _emoji(self, key: str) -> str:
         """Look up a configured emoji. Missing or blank means 'render nothing'."""
         configured = self.config.get("emoji", {})
-        value = configured.get(key, DEFAULT_EMOJI.get(key, ""))
-        return str(value or "")
+        value = str(configured.get(key, DEFAULT_EMOJI.get(key, "")) or "")
+        if self._modern and value and not value.startswith("<"):
+            # Someone's own custom emoji stays; the standard ones make way.
+            if key in ("online", "offline"):
+                own = self.bot_emoji.tag("_on" if key == "online" else "_off")
+                return own or value
+            if key in ("idle", "queue_speed"):
+                return ""
+        return value
+
+    async def _ready_emoji(self) -> None:
+        try:
+            await self.bot_emoji.sync(self.bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Setting up the bot's emoji failed -- drawing "
+                             "with ordinary characters")
+
+    def _smooth_bar(self, percent: Any, colour: str, tiles: int) -> str:
+        """The modern look's bar: the bot's own emoji, or characters of
+        about the same length while there are none."""
+        drawn = "" if self._plain_bars else \
+            self.bot_emoji.bar(percent, colour, tiles)
+        if drawn:
+            return drawn
+        segments = round(tiles * TILE_PX / GLYPH_SEGMENT_PX)
+        full = botemoji.filled(percent, segments)
+        return "▰" * full + "▱" * (segments - full)
 
     @staticmethod
     def _visible_len(text: str) -> int:
@@ -1977,7 +2077,7 @@ class Dashboard(commands.Cog):
         straight left edge instead of a ragged one made of glyphs with
         different widths.
         """
-        emoji = self._emoji(key)
+        emoji = "" if self._modern else self._emoji(key)
         if not emoji:
             return text.strip()
         if self.label_emoji_suffix:
@@ -2020,6 +2120,8 @@ class Dashboard(commands.Cog):
                    Heavier, more separation.
         "plain" -- bold text, no container.
         """
+        if self._modern:
+            return str(value)            # _add_stat makes it the big line
         if self.field_style == "boxed":
             return f"```{value}```"
         if self.field_style == "plain":
@@ -2034,6 +2136,9 @@ class Dashboard(commands.Cog):
 
     def _total_uptime_stat(self):
         """Total Uptime as (label, rendered value), or None when unknown."""
+        if self._modern:
+            up = self.state.uptime_seconds()
+            return ("Uptime", format_duration(up)) if up else None
         label = self._nowrap(self._label("uptime", "Total Uptime"))
         if self.uptime_relative and self.state.up_since:
             return label, discord_timestamp(self.state.up_since, "R")
@@ -2188,8 +2293,8 @@ class Dashboard(commands.Cog):
         """
         esc = md
         kind = str(session.get("media_type") or "").lower()
-        title = str(session.get("title") or "").strip()
-        series = str(session.get("series") or "").strip()
+        title = " ".join(str(session.get("title") or "").split())
+        series = " ".join(str(session.get("series") or "").split())
         if kind == "track":
             name = f"{series} \u2013 {title}" if series and title else \
                 (title or series)
@@ -2234,7 +2339,8 @@ class Dashboard(commands.Cog):
         return "" if self.title_wrap == "wrap" else "### "
 
     def _wrap_headline(self, title: str, suffix: str = "",
-                       prefix: str = "", line_prefix: str = "") -> str:
+                       prefix: str = "", line_prefix: str = "",
+                       budget: float = 0.0) -> str:
         """Break a card title so it never sets the embed's width.
 
         Measured against the bar, because the bar is the reference width
@@ -2247,8 +2353,9 @@ class Dashboard(commands.Cog):
             one = f"{prefix} {headline}".strip() if prefix else headline
             return f"{line_prefix}{one}"
         caps = bool(self.bar.cap_left) + bool(self.bar.cap_right)
-        budget = self._bar_line_px(self.bar, self.bar.segments, caps,
-                                   with_percent=self._bar_percent)
+        budget = budget or self._bar_line_px(self.bar, self.bar.segments,
+                                             caps,
+                                             with_percent=self._bar_percent)
         if self.title_wrap == "truncate":
             # Symmetry mode: every card gets exactly one heading line, so
             # the decision must be made at HEADING size. The wrap loop
@@ -2720,6 +2827,17 @@ class Dashboard(commands.Cog):
         # value and the box costs nothing; a boxed download is a name, a
         # bar and three details, so every queued item became a tall slab.
         # The stat values can stay boxed while the queue stays compact.
+        if self._modern:
+            shown = f"{100 if percent >= 100 else int(max(0.0, percent))}%"
+            how = [md(d) for d in detail]
+            first = how[:1] if (download.get("status")
+                                or download.get("timeleft")) else []
+            lines = [md(self._truncate(name)),
+                     self._smooth_bar(percent, "b", DOWNLOAD_TILES)
+                     + "  " + " · ".join([shown] + first)]
+            if how[len(first):]:
+                lines.append("-# " + " · ".join(how[len(first):]))
+            return "\n".join(lines)
         boxed = self._downloads_boxed
         bar = self.bar.render(percent, show_percent=False, inline=not boxed)
         pct = f"{int(max(0.0, min(100.0, percent))) if percent < 100 else 100}%"
@@ -2927,7 +3045,8 @@ class Dashboard(commands.Cog):
                 # what they add up to. Response time moved down beside the
                 # uptime figures, which is the health block.
                 self._pending_stats.append(
-                    (self._label("bandwidth", "Total"),
+                    (self._label("bandwidth", "Bandwidth" if self._modern
+                                 else "Total"),
                      format_bitrate((activity or {}).get("total_bandwidth", 0))
                      or "0 Mbps"))
             if live_row:
@@ -3023,7 +3142,8 @@ class Dashboard(commands.Cog):
         else:
             self._add_offline_fields(embed, uptime)
 
-        if dash.get("name"):
+        if dash.get("name") and not (
+                self._modern and dash["name"] == "Your Plex Dashboard"):
             author = dash["name"]
             if self.stats_in_author and stats:
                 author = f"{author} · {' · '.join(stats)}"
@@ -3047,8 +3167,11 @@ class Dashboard(commands.Cog):
         else:
             cadence = (f"next update ~{int(interval)}s" if interval < 120
                        else f"next update ~{interval / 60:.0f} min")
+        if self._modern:
+            cadence = cadence.split(" · ")[0]
         embed.set_footer(
-            text=f"Last updated · {BUILD} · {cadence}",
+            text=f"{BUILD} · {cadence}" if self._modern
+            else f"Last updated · {BUILD} · {cadence}",
             icon_url=dash.get("footer_icon_url") or None,
         )
 
@@ -3110,7 +3233,7 @@ class Dashboard(commands.Cog):
                 hidden += 1
                 continue
             label = config.get("display_name", library["name"])
-            emoji = config.get("emoji", "")
+            emoji = "" if self._modern else config.get("emoji", "")
             self._add_stat(embed, self._nowrap(f"{emoji} {label}".strip()),
                            self._gap(self._box(format_count(library["count"]))))
             shown += 1
@@ -3176,29 +3299,44 @@ class Dashboard(commands.Cog):
             unreachable = ", ".join(downloads.get("unreachable") or [])
             if queue:
                 total_queued = downloads.get("queued_total") or len(queue)
-                body = self._join_within_limit([self._download_line(d) for d in queue])
+                # The bot's emoji take up a field's room fast: a few of them.
+                *before, body = self._chunk_within_limit(
+                    [self._download_line(d) for d in queue],
+                    "\n" if self._modern else "\n\n",
+                    max_chunks=3 if self._modern else 1)
                 tail: List[str] = []
                 if unreachable:
                     # Without this the count reads as complete.
                     tail.append(f"can't reach {unreachable}")
-                if self.panels["queue_speed"] and downloads.get("speed"):
+                # One job moving already shows the speed beside it.
+                told = self._modern and sum(
+                    1 for d in queue if d.get("speed")) == 1
+                if self.panels["queue_speed"] and downloads.get("speed") \
+                        and not told:
                     tail.append(f"{self._emoji('queue_speed')} `{downloads['speed']}` total".strip())
                 if self.panels["total_space"] and downloads.get("diskspacetotal1"):
                     tail.append(f"`{downloads['diskspacetotal1']}` disk")
                 if tail:
                     # The body is already packed to the field budget, so the
                     # tail has to be accounted for rather than just appended.
-                    suffix = "\n" + " · ".join(tail)
+                    suffix = ("\n-# " if self._modern else "\n") \
+                        + " · ".join(tail)
                     room = FIELD_LIMIT - self.GAP_ALLOWANCE - len(suffix)
                     if len(body) > room:
                         body = body[: max(0, room - 1)].rstrip() + "…"
                     body += suffix
-                self._titled_field(
-                    embed, "downloading",
-                    f"Downloading — {total_queued}"
-                    + (f" (showing {len(queue)})" if total_queued > len(queue)
-                       else ""),
-                    self._gap(body))
+                heading = (f"Downloading — {total_queued}"
+                           + (f" (showing {len(queue)})"
+                              if total_queued > len(queue) else ""))
+                if before:
+                    self._titled_field(embed, "downloading", heading,
+                                       before[0])
+                    for part in before[1:] + [self._gap(body)]:
+                        embed.add_field(name="\u200b", value=part,
+                                        inline=False)
+                else:
+                    self._titled_field(embed, "downloading", heading,
+                                       self._gap(body))
             elif unreachable:
                 # Not "Queue is empty": nobody knows that right now.
                 self._titled_field(
@@ -3310,6 +3448,15 @@ class Dashboard(commands.Cog):
             if uptime.get(key) is not None
         ]
         self._begin_stats()
+        if self._modern:
+            for label, value in available:
+                number, unit = label[:-1], label[-1]
+                self._add_stat(
+                    embed, self._nowrap(f"Last {number} "
+                                        f"{'hours' if unit == 'h' else 'days'}"),
+                    f"{value:.2f}".rstrip("0").rstrip(".") + "%")
+            self._pad_row(embed)
+            return
         for label, value in available:
             # Built through _label like every other stat, so the emoji lands
             # on the configured side instead of always leading.
@@ -3321,7 +3468,7 @@ class Dashboard(commands.Cog):
 
     def _add_legend(self, embed) -> None:
         """One subtext line decoding the colors: dots and bar fills."""
-        if not self.panels.get("legend", True):
+        if self._modern or not self.panels.get("legend", True):
             return
         parts = [
             f"{self._emoji('online')} Online",
@@ -3436,13 +3583,23 @@ class Dashboard(commands.Cog):
         self._compact_parts = []
 
     def _add_stat(self, embed, name: str, value: str) -> None:
-        """One inline stat, honouring stat_columns.
+        """One inline stat, honouring stat_columns. The modern look puts the
+        number on top, in the field's name, and what it is under it.
 
         Discord always packs three inline fields per row and offers no
         column control, so two-column mode is produced by slipping a blank
         field in after every pair -- the blank takes the third slot and the
         row breaks where we want it.
         """
+        if self._modern:
+            value = value.replace("\n\u200b", "").strip("*` ")
+            # A field's name shows a <t:...> as typed, so a live time is
+            # written out.
+            stamp = _re.fullmatch(r"<t:(\d+):R>", value)
+            if stamp:
+                value = format_duration(max(0.0, time.time()
+                                            - int(stamp[1])))
+            name, value = value or "–", f"-# {md(name)}"
         if self._compact:
             # Strip the box so a run of them reads as one line rather than
             # a row of pills.
@@ -3639,8 +3796,9 @@ class Dashboard(commands.Cog):
         is_series = bool(session.get("series"))
         kind = "tv" if is_series else "movie"
         title = str(session.get("series") or session.get("title") or "")
+        year = "" if is_series else str(session.get("year") or "")
         cache = self.__dict__.setdefault("_seerr_posters", {})
-        known = cache.get((kind, title))
+        known = cache.get((kind, title, year))
         if known and time.monotonic() - known[1] < self.SEERR_POSTER_TTL:
             return known[0]
         url = None
@@ -3648,16 +3806,26 @@ class Dashboard(commands.Cog):
             tmdb = next((k.split(":", 2)[2] for k in keys
                          if k.startswith("id:tmdb:")), None)
             if tmdb and tmdb.isdigit():
-                found = seerr_summarize(await seerr.details(kind, int(tmdb)))
-                url = (found or {}).get("poster_url") or None
-            if url is None and title:
-                year = "" if is_series else str(session.get("year") or "")
-                for found in await seerr.search(title, timeout=5):
+                try:
+                    found = seerr_summarize(
+                        await seerr.details(kind, int(tmdb)))
+                    url = (found or {}).get("poster_url") or None
+                except SeerrError as exc:
+                    # Plex can have an id TMDB has since removed, which
+                    # Seerr answers with an error. Its title may still be
+                    # found. (Not reachable at all, status 0: nothing will.)
+                    if not exc.status:
+                        raise
+                    logger.debug("Seerr has no %s %s (%s) -- trying its "
+                                 "title", kind, tmdb, exc)
+            for name in ([title] + _title_cuts(title)) if title else ():
+                if url is not None:
+                    break
+                for found in await seerr.search(name, timeout=5):
                     if found.get("media_type") == kind \
                             and found.get("poster_url") \
                             and _same_title(title, found.get("title"))\
-                            and (not year or not found.get("year")
-                                 or found.get("year") == year):
+                            and _near_year(year, found.get("year")):
                         url = found["poster_url"]
                         break
         except Exception as exc:
@@ -3665,7 +3833,7 @@ class Dashboard(commands.Cog):
             return None                  # not cached: try again next time
         if len(cache) > 500:
             cache.clear()
-        cache[(kind, title)] = (url, time.monotonic())
+        cache[(kind, title, year)] = (url, time.monotonic())
         return url
 
     @staticmethod
@@ -3728,6 +3896,87 @@ class Dashboard(commands.Cog):
             return 0
         return max(0, min(renderer.segments - 4,
                           round(SQUARE_ART_EXTRA_PX / pitch)))
+
+    def _compact_lines(self, session: Dict[str, Any],
+                       art_px: float) -> List[str]:
+        """A stream card in the modern look: title, who, bar, time, how.
+
+        art_px is how wide Discord draws the card's art (0: none). What the
+        art leaves of the card's width is this text's column, and nothing
+        here may be wider than it, or this one card would stick out.
+        """
+        esc = md
+        transcoding = session.get("decision") == "transcode"
+        colour = "a" if transcoding else "g"
+        paused = bool(session.get("paused"))
+        column = BAR_TILES * TILE_PX + THUMB_BOX_PX - art_px + (
+            0.0 if art_px else THUMB_MARGIN_PX)
+        budget = (column - 8.0) * MEASURED_AT
+
+        title, suffix = self._headline_parts(session)
+        icon = self._emoji("paused" if paused else "playing")
+        if icon and not icon.startswith("<"):       # not one they picked
+            icon = self.bot_emoji.tag(
+                colour + ("hold" if paused else "play")) or icon
+        lines = [self._wrap_headline(title, suffix, icon,
+                                     line_prefix=self._card_heading,
+                                     budget=budget)]
+
+        # Names people and their devices choose: kept to one line each.
+        user = textwidth.truncate(" ".join(str(self.user_mapping.get(
+            session.get("user", ""), session.get("user", "Unknown"))
+        ).split()), budget, bold=True)
+        who = f"**{esc(user)}**"
+        player = " ".join(
+            str(session.get("player") or "").split(".")[0].split())
+        room = budget - textwidth.px(f"{user} · ", bold=True)
+        if player and room > 40:
+            who += f" · {esc(textwidth.truncate(player, room))}"
+        lines.append(f"-# {who}")
+
+        padding = round((column - BAR_TILES * TILE_PX) / PAD_PX)
+        lines.append(self._smooth_bar(session.get("progress", 0), colour,
+                                      BAR_TILES)
+                     + "\u00a0" * padding + BLANK)
+
+        timing = []
+        length, offset = session.get("duration"), session.get("view_offset")
+        if length:
+            timing.append(f"{format_hms(offset or 0, length)} / "
+                          f"{format_hms(length, length)}")
+        if paused:
+            timing.append(self.paused_text)
+        elif self.live_eta and length and offset is not None \
+                and length > offset:
+            finish = datetime.now(timezone.utc) + timedelta(
+                milliseconds=length - offset)
+            timing.append(f"ends {discord_timestamp(finish, 'R')}")
+        if any(timing):
+            lines.append(" · ".join(t for t in timing if t))
+
+        how = TautulliClient.describe_playback(session)
+        if not self.show_hw_encode:
+            how = how.replace(" (HW)", "")
+        if session.get("resolution") and "→" not in how:
+            how += f" · {self._pretty_resolution(session['resolution'])}"
+        album = ""
+        if str(session.get("media_type") or "").lower() == "track":
+            album = " ".join(str(session.get("album") or "").split())
+            year = str(session.get("year") or "").strip()
+            album = textwidth.truncate(
+                album, budget - (textwidth.px(f" ({year})") if year else 0),
+                size=SMALL_PX) + (f" ({year})" if album and year else "")
+        def fits(text: str) -> bool:
+            return textwidth.px(text, size=SMALL_PX) <= budget
+        parts = [how.replace(" · ", ", "),
+                 format_bitrate(session.get("bitrate"))]
+        rest = " · ".join(p for p in parts if p)
+        if album and fits(f"{album} · {rest}"):
+            details = [f"{album} · {rest}"]
+        else:
+            details = [album] + ([rest] if fits(rest) else parts)
+        lines += [f"-# {esc(line)}" for line in details if line]
+        return lines
 
     def _card_lines(self, session, index: int, posters) -> List[str]:
         """One stream card's description lines, in the configured layout."""
@@ -3829,6 +4078,9 @@ class Dashboard(commands.Cog):
                    and index < len(posters) else None)
             has_art = bool(remote_url) or (
                 bool(art) and not isinstance(art, Exception))
+            show_blank = (not has_art and self._artwork != "off"
+                          and bool(self._placeholder_url))
+            square = str(session.get("media_type") or "").lower() == "track"
             trim = self._square_art_trim(session) if has_art else 0
             renderers = list({id(self.bar): self.bar,
                               id(self.bar_transcode): self.bar_transcode}
@@ -3836,13 +4088,21 @@ class Dashboard(commands.Cog):
             for renderer in renderers:
                 renderer.segments -= trim
             try:
-                lines = self._card_lines(session, index, posters)
+                if self._modern:
+                    lines = self._compact_lines(
+                        session, 0.0 if not (has_art or show_blank)
+                        else THUMB_BOX_PX if has_art and square
+                        else THUMB_BOX_PX * 2 / 3)
+                else:
+                    lines = self._card_lines(session, index, posters)
             finally:
                 for renderer in renderers:
                     renderer.segments += trim
 
             card = discord.Embed(description="\n".join(lines), colour=colour)
 
+            if show_blank:
+                card.set_thumbnail(url=self._placeholder_url)
             if self._artwork == "off":
                 poster = None
             elif self._artwork == "remote":
@@ -3911,8 +4171,23 @@ class Dashboard(commands.Cog):
 
     async def _compose(self, use_cache: bool = False):
         """Assemble embeds, resolve the attachment diff, sync the pager."""
+        if self._modern and not self._emoji_started:
+            self._emoji_started = True
+            self._track(self._ready_emoji())
         embed = await self.build_embed(use_cache=use_cache)
         cards, desired = await self._build_stream_cards()
+        if self._modern and self.bot_emoji.ready:
+            # A bar of emoji is long as text, and a message holds 6000
+            # characters. A full page that would go over gets plain bars
+            # rather than lose a card.
+            shared = 0 if self.cards_channel_id and self.bot.get_channel(
+                self.cards_channel_id) is not None else len(embed)
+            if shared + sum(len(card) for card in cards) > 5900:
+                self._plain_bars = True
+                try:
+                    cards, desired = await self._build_stream_cards()
+                finally:
+                    self._plain_bars = False
 
         for name, _key, _data in desired:
             if name == "plexicon.png":
