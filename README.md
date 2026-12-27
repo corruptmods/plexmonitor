@@ -47,7 +47,8 @@ Seerr — with an optional AI assistant for "what should I watch?" questions.
   with the poster, a **Watch on Plex** button, and who asked for it.
 - **Report a problem.** A button on the panel (or `/issue`) files a Seerr
   issue for something on Plex that won't play, has bad sound or subtitles, or
-  is missing episodes. With Seerr AI, most of these fix themselves.
+  is missing episodes. With Seerr AI, most of these fix themselves, and music
+  can be reported too.
 - **Private AI assistant.** Ask in plain words ("something like Severance but
   shorter?"). The answer is visible only to the person who asked, and each
   suggestion comes with a Request or Watch on Plex button. The answers come

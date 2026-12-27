@@ -27,17 +27,29 @@ MAX_BODY = 16 * 1024 * 1024
 
 
 class RedirectRefused(aiohttp.ClientError):
-    """A redirect to another host (or from https down to http)."""
+    """A redirect to another host or port (or from https down to http)."""
 
 
 class TooBig(aiohttp.ClientError):
     """An answer far bigger than the service ever sends."""
 
 
+def _same_place(here: URL, there: URL) -> bool:
+    """Whether a redirect stays with the service that was asked: the same
+    scheme, host and port, or plain http moving up to https on the usual
+    ports. Another port on the same host is another service."""
+    if there.host != here.host:
+        return False
+    if (there.scheme, there.port) == (here.scheme, here.port):
+        return True
+    return (here.scheme, here.port) == ("http", 80) \
+        and (there.scheme, there.port) == ("https", 443)
+
+
 async def request(session: aiohttp.ClientSession, method: str,
                   url: Union[str, URL], **kwargs: Any
                   ) -> aiohttp.ClientResponse:
-    """session.request(), following same-host redirects only. Use as
+    """session.request(), following same-service redirects only. Use as
     `async with await request(...) as response:`."""
     target = url if isinstance(url, URL) else URL(url)
     for _ in range(MAX_REDIRECTS + 1):
@@ -48,9 +60,9 @@ async def request(session: aiohttp.ClientSession, method: str,
         location = response.headers.get("Location", "")
         response.release()
         following = target.join(URL(location)) if location else None
-        if following is None or following.host != target.host or (
-                target.scheme == "https" and following.scheme != "https"):
-            where = following.host if following is not None else "nowhere"
+        if following is None or not _same_place(target, following):
+            where = str(following.origin()) if following is not None \
+                and following.host else "nowhere"
             raise RedirectRefused(
                 f"{target.host} redirects to {where} -- set the address to "
                 "where it really is")

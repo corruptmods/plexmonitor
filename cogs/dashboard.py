@@ -62,7 +62,7 @@ logger = logging.getLogger("plexmonitor.dashboard")
 
 # Bumped on every code change. Shown in the embed footer and logged at
 # startup, so "is my new code actually running?" is answered by looking.
-BUILD = "v1.2.1"
+BUILD = "v1.2.2"
 # Longest the bot's status goes without being re-sent (see _sync_presence).
 PRESENCE_REFRESH = 15 * 60.0
 # Shortest gap between two status changes.
@@ -1507,6 +1507,13 @@ class Dashboard(commands.Cog):
                 "Webhook agent at http://<this host>:%d/webhook",
                 self.webhook["port"], self.webhook["port"],
             )
+            if self.webhook["secret"]:
+                logger.info("The webhook needs its secret: add / and "
+                            "webhook.secret from data/config.json to that "
+                            "address")
+            else:
+                logger.info("The webhook has no secret (webhook.secret in "
+                            "data/config.json) -- see SETUP.md to add one")
         except OSError as exc:
             # A taken port must not stop the bot -- polling still works.
             logger.error("Could not bind webhook port %d (%s) -- realtime "
@@ -5321,7 +5328,11 @@ class Dashboard(commands.Cog):
           - it was downloading and due to finish by now (its time left,
             with some slack, had run out since it was last seen): finished.
             A fast download can go from 60% to done between two reads;
-          - otherwise (pulled at 40% with an hour to go): cancelled.
+          - it was downloading with an hour to go: cancelled;
+          - otherwise (still waiting its turn, or no time left known): no
+            telling. A small download can start and finish between two
+            reads. Not recorded here; the *arr apps' and the client's own
+            history show it if it did finish.
         Cancelling something just before it would have finished counts as a
         completion -- an acceptable error for a panel whose job is to say
         what landed.
@@ -5343,6 +5354,7 @@ class Dashboard(commands.Cog):
 
         finished = set((downloads or {}).get("finished") or [])
         now = time.monotonic()
+        recorded = len(self._completed)
         changed = False
         for key, last in list(self._queue_seen.items()):
             if key in current or key.split(":", 1)[0] in unread:
@@ -5351,9 +5363,15 @@ class Dashboard(commands.Cog):
             progress = float(last.get("progress") or 0)
             if not (key in finished or progress >= self.COMPLETION_PROGRESS
                     or self._was_due(last, now)):
-                logger.info("Job left the queue at %.0f%% -- treating as "
-                            "cancelled, not completed: %s", progress,
-                            last.get("name"))
+                if last.get("eta_s") is None or last.get("status"):
+                    logger.info("Job left the queue, last seen at %.0f%%: "
+                                "finished between two checks, or removed: %s",
+                                progress, last.get("name"))
+                    changed = True       # its history may have the answer
+                else:
+                    logger.info("Job left the queue at %.0f%% with time still "
+                                "to go -- treating as cancelled: %s",
+                                progress, last.get("name"))
                 continue
             self._completed.append({
                 "name": last.get("name") or "Unknown",
@@ -5371,9 +5389,10 @@ class Dashboard(commands.Cog):
                                      "eta_s": slot.get("eta_s"),
                                      "seen_at": now}
         if changed:
-            self._prune_completed()
-            self._write_json(self.completed_file,
-                             {"items": self._completed})
+            if len(self._completed) != recorded:
+                self._prune_completed()
+                self._write_json(self.completed_file,
+                                 {"items": self._completed})
             self._recent_cache = None    # surface it on the next build
 
     # A vanished job counts as finished when its time left had run out

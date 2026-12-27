@@ -104,15 +104,18 @@ class ReportPanelButton(ui.DynamicItem[ui.Button],
             await interaction.response.send_message(
                 "Reporting is switched off right now.", ephemeral=True)
             return
-        await interaction.response.send_modal(ReportModal(requests))
+        await interaction.response.send_modal(ReportModal(
+            requests, music=requests.seerr.music_known))
 
 
 class ReportModal(ui.Modal, title="Report a problem"):
     query = ui.TextInput(label="Which movie or show?",
                          placeholder="e.g. Severance", max_length=200)
 
-    def __init__(self, requests) -> None:
+    def __init__(self, requests, music: bool = False) -> None:
         super().__init__(timeout=requestui.FORM_TIMEOUT)
+        if music:
+            self.query.label = "Which movie, show, album or artist?"
         self.requests = requests
 
     async def on_submit(self, interaction: discord.Interaction) -> None:

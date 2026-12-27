@@ -201,7 +201,9 @@ There's no request command. It's an embed with up to three buttons:
   assistant. It only appears while the assistant is set up.
 - **Report a problem** asks which title (only what's on Plex), then opens the
   same form as `/issue`: won't play, sound, subtitles, missing episodes, wrong
-  episode, or something else. It files a Seerr issue as the person.
+  episode, or something else. It files a Seerr issue as the person. With
+  Seerr AI's music on, albums and artists can be reported too: missing songs,
+  sound, a wrong song or cover, or something else.
   - **With plain Seerr**, the admins see it in Seerr like any issue.
   - **With [Seerr AI](https://github.com/corruptmods/seerrai)**, most are fixed
     automatically, and Seerr AI posts what it did on the issue. A file that
@@ -299,19 +301,23 @@ The dashboard refreshes on a timer, and also within seconds of a playback
 change if Tautulli tells it. In Tautulli: **Settings → Notification Agents →
 Add a new notification agent → Webhook**, with:
 
-- **Webhook URL:** `http://<bot host>:8322/webhook`
+- **Webhook URL:** `http://<bot host>:8322/webhook/<secret>`, with
+  `webhook.secret` from `data/config.json` as the secret
 - **Webhook Method:** `POST`
 - **Triggers:** Playback Start, Playback Stop, Playback Pause, Playback Resume
 
 Port 8322 is published by `compose.yaml` on every interface of the host, and
 Docker bypasses most host firewalls. Keep the host off the internet, or bind it
-to one address in `compose.yaml` (for example `"192.168.1.10:8322:8322"`). To
-require a secret, set `webhook.secret` in `data/config.json` and use
-`http://<bot host>:8322/webhook/<secret>` instead. Without the secret, anyone
-who can reach the port can trigger refreshes (rate limited). Connections that
-go quiet are closed after a few seconds, so holding many open can't starve
-the bot. Not using the webhook? Set `webhook.enabled` to `false` and remove
-the `ports:` lines from `compose.yaml`.
+to one address in `compose.yaml` (for example `"192.168.1.10:8322:8322"`).
+
+New installs get a random secret. Installs from before 1.2.2 may have none
+(`"secret": ""`); those use `http://<bot host>:8322/webhook`, and anyone who
+can reach the port can trigger refreshes (rate limited). To add one, put a long
+random value in `webhook.secret`, then change the URL in Tautulli to match.
+
+Connections that go quiet are closed after a few seconds, so holding many open
+can't starve the bot. Not using the webhook? Set `webhook.enabled` to `false`
+and remove the `ports:` lines from `compose.yaml`.
 
 ### Download clients
 

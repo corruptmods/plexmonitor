@@ -15,6 +15,12 @@ for source in "$DEFAULTS_DIR"/*; do
     if [ ! -e "$target" ]; then
         echo "Seeding default: $(basename "$source")"
         cp -r "$source" "$target"
+        if [ "$(basename "$source")" = "config.json" ]; then
+            # A new install gets its own webhook secret. An existing
+            # config.json is never touched.
+            secret="$(python -c 'import secrets; print(secrets.token_hex(16))')"
+            sed -i "s/\"secret\": \"\"/\"secret\": \"$secret\"/" "$target"
+        fi
     fi
 done
 

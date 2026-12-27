@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.2.2
+
+- **Report a problem covers music** (with Seerr AI's music on): the panel's
+  button and `/issue` find albums and artists on Plex too. Seerr files music
+  issues on the artist, so the album is named in the report.
+- **`/issue` takes a typed title.** Pick from the list as before, or press
+  Enter and it searches.
+- **Finished downloads are no longer logged as cancelled.** Small, fast ones
+  could finish between two checks, or show no time left at the very end.
+- **New installs get a webhook secret** in `data/config.json`. Existing ones
+  keep working as they are; SETUP.md says how to add one.
+- `/issue` is for members of the bot's server, like the other commands.
+- Services that redirect to another port on the same host need their real
+  address in `.env`. The error in the log says where they point.
+- Updated python-socketio and python-dotenv.
+
 ## 1.2.1
 
 - Music stream cards are the same width as film and series cards. Album

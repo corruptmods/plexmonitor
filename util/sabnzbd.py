@@ -50,6 +50,7 @@ class SabnzbdClient(DownloadClient):
         # Paused as a whole, SABnzbd still reports each job's own status
         # ("Downloading"), with a 0:00:00 time left.
         all_paused = queue.get("paused") is True
+        speed = number(queue.get("kbpersec")) * 1024
         items = []
         for slot in queue.get("slots") or []:
             status = str(slot.get("status") or "").strip().lower()
@@ -57,7 +58,7 @@ class SabnzbdClient(DownloadClient):
             word = ("paused" if all_paused and not forced
                     else STATUS_WORDS.get(status, ""))
             timeleft = str(slot.get("timeleft") or "")
-            items.append(self.item(
+            item = self.item(
                 slot.get("nzo_id") or slot.get("filename") or "",
                 slot.get("filename"),
                 number(slot.get("percentage")),
@@ -65,14 +66,19 @@ class SabnzbdClient(DownloadClient):
                 number(slot.get("mb"), -1) * 1024 * 1024,
                 status=word,
                 timeleft="" if word or timeleft == "0:00:00" else timeleft,
-                category=slot.get("cat")))
+                category=slot.get("cat"))
+            if not word and speed > 0 and timeleft == "0:00:00":
+                # Moving, with under a second to go. (With nothing moving,
+                # 0:00:00 means SABnzbd can't tell.)
+                item["eta_s"] = 0
+            items.append(item)
         # SABnzbd reports one speed for the whole queue: it's a job's own
         # only when that job is the one downloading.
         downloading = [i for i in items if not i["status"]]
         if len(downloading) == 1:
-            downloading[0]["speed_bps"] = number(queue.get("kbpersec")) * 1024
+            downloading[0]["speed_bps"] = speed
         return items, {
-            "speed_bps": number(queue.get("kbpersec")) * 1024,
+            "speed_bps": speed,
             "disk_free": _disk(queue.get("diskspace1")),
             "disk_total": _disk(queue.get("diskspacetotal1")),
         }

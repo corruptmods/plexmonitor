@@ -116,6 +116,11 @@ ISSUE_LABELS = {"video": "Won't play, or the picture is wrong",
                 "other": "Something else"}
 # Only for shows.
 ISSUE_TV_ONLY = ("missing", "wrong")
+# What it offers for an album or artist.
+MUSIC_ISSUE_LABELS = {"tracks": "Missing songs or albums",
+                      "audio": "Sound problem",
+                      "music": "Wrong song, album or cover",
+                      "other": "Something else"}
 # What happens next, as the reporter is told: with Seerr AI (ISSUE_NEXT),
 # and with plain Seerr, where an admin handles every issue (ISSUE_TOLD).
 ISSUE_TOLD = "It's in Seerr and the admins have been told."
@@ -137,6 +142,8 @@ ISSUE_SENT = {"video": ("video", ""), "audio": ("audio", ""),
               "subtitles": ("subtitles", ""),
               "missing": ("other", "Missing episodes."),
               "wrong": ("other", "Wrong episode."),
+              "tracks": ("other", "Missing songs or albums."),
+              "music": ("other", "Wrong song, album or cover."),
               "other": ("other", "")}
 
 
@@ -182,13 +189,17 @@ class IssueModal(ui.Modal):
 
     def __init__(self, cog: "Requests", media_id: int, kind: str,
                  title: str, radio: bool = True) -> None:
+        """`kind` is movie, tv, album or artist."""
         super().__init__(title=requestui._clip(f"Report: {title}", 45),
                          timeout=requestui.FORM_TIMEOUT)
         self.cog = cog
         self.media_id = media_id
         self.kind = kind
-        offered = {value: label for value, label in ISSUE_LABELS.items()
-                   if kind == "tv" or value not in ISSUE_TV_ONLY}
+        self.title_said = title
+        music = kind in ("album", "artist")
+        offered = MUSIC_ISSUE_LABELS if music else {
+            value: label for value, label in ISSUE_LABELS.items()
+            if kind == "tv" or value not in ISSUE_TV_ONLY}
         if radio and hasattr(ui, "RadioGroup"):
             self.problem = ui.RadioGroup(options=[
                 discord.RadioGroupOption(label=label, value=value)
@@ -212,6 +223,8 @@ class IssueModal(ui.Modal):
         self.details = ui.TextInput(style=discord.TextStyle.paragraph,
                                     max_length=1000, required=False,
                                     placeholder=(
+                                        "Optional: track 4 skips near the end"
+                                        if music else
                                         "Optional: audio drifts out of sync "
                                         "about 40 minutes in"))
         self.add_item(ui.Label(text="Anything else? (optional)",
@@ -231,12 +244,17 @@ class IssueModal(ui.Modal):
         await self.cog.file_issue(
             interaction, self.media_id, self._problem_value(),
             str(self.details.value or ""), number(self.season),
-            number(self.episode))
+            number(self.episode),
+            album=self.title_said if self.kind == "album" else "",
+            music=self.kind in ("album", "artist"))
 
     async def on_error(self, interaction, error) -> None:
         logger.exception("Issue form failed", exc_info=error)
         await requestui.sorry(interaction,
                               "Something went wrong filing that — try again.")
+
+
+PICK_EMOJI = {"movie": "🎬", "tv": "📺", "album": "💿", "artist": "🎤"}
 
 
 class ReportPick(ui.View):
@@ -247,7 +265,6 @@ class ReportPick(ui.View):
     def __init__(self, cog: "Requests", picks: List[Dict[str, Any]]) -> None:
         super().__init__(timeout=requestui.FORM_TIMEOUT)
         self.cog = cog
-        self.picks = {str(r["media_id"]): r for r in picks}
         if len(picks) == 1:
             button = ui.Button(label="Report a problem", emoji="🛠️",
                                style=discord.ButtonStyle.primary)
@@ -257,12 +274,14 @@ class ReportPick(ui.View):
         select = ui.Select(placeholder="Pick the title", options=[
             discord.SelectOption(
                 label=requestui._clip(seerrapi.display_title(r), 100),
-                emoji="🎬" if r["media_type"] == "movie" else "📺",
-                value=str(r["media_id"]))
-            for r in picks])
+                emoji=PICK_EMOJI.get(r["media_type"], "📺"),
+                # Its place in the list: an artist's albums all share one
+                # media ID.
+                value=str(index))
+            for index, r in enumerate(picks)])
 
         async def picked(interaction: discord.Interaction) -> None:
-            await self._chosen(self.picks[select.values[0]])(interaction)
+            await self._chosen(picks[int(select.values[0])])(interaction)
         select.callback = picked
         self.add_item(select)
 
@@ -602,18 +621,21 @@ class Requests(commands.Cog):
         text = " ".join(title.split())
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            results = await self.seerr.search(text)
+            results, music = await asyncio.gather(
+                self.seerr.search(text), self._music_matches(text))
         except SeerrError as exc:
             await interaction.followup.send(explain(exc), ephemeral=True)
             return
+        results = results + music
 
         def on_plex(found):
-            return [r for r in found
-                    if r.get("on_plex") and r.get("media_id")]
+            return [r for r in found if r.get("on_plex") and (
+                r.get("media_id") or r["media_type"] in ("album", "artist"))]
         # What was typed names a title: only that one, or none if it is not
         # on Plex -- never some other title that merely came up.
         exact = [r for r in results if matches_title(text, r)]
-        picks = on_plex(exact if exact else results)[:25]
+        picks = await self._with_media_ids(
+            on_plex(exact if exact else results)[:25])
         if not picks:
             await interaction.followup.send(
                 f"I can't find “{discord.utils.escape_markdown(text)}” on "
@@ -625,6 +647,31 @@ class Requests(commands.Cog):
             f"Report a problem with **"
             f"{discord.utils.escape_markdown(seerrapi.display_title(picks[0]))}"
             "**?", view=ReportPick(self, picks), ephemeral=True)
+
+    async def _with_media_ids(self, picks: List[Dict[str, Any]]
+                              ) -> List[Dict[str, Any]]:
+        """Music search results don't say which of Seerr's media they are;
+        their own pages do, and an artist's albums share one, so each artist
+        is looked up once. What can't be read is left out."""
+        async def look_up(pick) -> Any:
+            try:
+                details = await self.seerr.music_details(
+                    pick["media_type"], pick["id"])
+            except SeerrError as exc:
+                logger.info("Looking up music to report failed: %s", exc)
+                return None
+            return (details.get("mediaInfo") or {}).get("id")
+
+        first = {}
+        for pick in picks:
+            if not pick.get("media_id"):
+                first.setdefault(pick.get("artist_id") or pick["id"], pick)
+        found = dict(zip(first, await asyncio.gather(
+            *map(look_up, first.values()))))
+        filled = [p if p.get("media_id") else
+                  {**p, "media_id": found[p.get("artist_id") or p["id"]]}
+                  for p in picks]
+        return [p for p in filled if p["media_id"]]
 
     async def card_for(self, kind: str, tmdb_id: int,
                        note: str = "") -> ui.LayoutView:
@@ -734,18 +781,19 @@ class Requests(commands.Cog):
     @app_commands.command(name="issue",
                           description="Report a problem with something on "
                                       "Plex")
-    @app_commands.describe(title="Start typing, then pick from the list")
+    @app_commands.describe(title="Pick from the list as you type, or press "
+                                 "Enter to search")
     @app_commands.guild_only()
     async def issue_command(self, interaction: discord.Interaction,
                             title: str) -> None:
-        if not await self._ready(interaction):
-            return
         match = ISSUE_VALUE.match(title.strip())
         if not match:
-            await interaction.response.send_message(
-                "Pick the title from the list that appears as you type — "
-                "that's how I know which copy on Plex you mean.",
-                ephemeral=True)
+            # Typed rather than picked, as music always is: the list has no
+            # time to search it.
+            await self.report(interaction, title)
+            return
+        if not await self._ready(interaction) \
+                or not await self._for_members(interaction):
             return
         media_id, kind = int(match[1]), match[2]
         name = match[4] or "this title"
@@ -773,7 +821,12 @@ class Requests(commands.Cog):
     @requestui.answers_errors("Filing an issue")
     async def file_issue(self, interaction: discord.Interaction,
                          media_id: int, problem: str, message: str,
-                         season: int, episode: int) -> None:
+                         season: int, episode: int, album: str = "",
+                         music: bool = False) -> None:
+        """`album` names the album in the issue: Seerr files music issues
+        on the artist."""
+        if not await self._for_members(interaction):
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             user = await self.seerr.user_for_discord(interaction.user.id)
@@ -787,7 +840,9 @@ class Requests(commands.Cog):
             return
         kind, said = ISSUE_SENT.get(problem, ISSUE_SENT["other"])
         issue_type = seerrapi.ISSUE_TYPES.get(kind, 4)
-        message = " ".join(part for part in (said, message.strip()) if part)
+        about = f"Album: {album}." if album else ""
+        message = " ".join(part for part in (said, about, message.strip())
+                           if part)
         try:
             issue = await self.seerr.create_issue(
                 user["id"], media_id, issue_type, message or "(no details)",
@@ -805,7 +860,8 @@ class Requests(commands.Cog):
             buttons = [ui.Button(label="View in Seerr", url=link,
                                  style=discord.ButtonStyle.link)] \
                 if link.startswith("http") else []
-            fixes_itself = await self.seerr.check_ai() is True
+            # Seerr AI doesn't replace music files itself.
+            fixes_itself = not music and await self.seerr.check_ai() is True
             body: List[ui.Item] = [ui.TextDisplay(
                 "### 🛠️ Problem reported\n" + (ISSUE_NEXT.get(
                     problem, ISSUE_TOLD) if fixes_itself else ISSUE_TOLD))]
