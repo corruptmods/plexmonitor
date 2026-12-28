@@ -1,9 +1,11 @@
 {
     "_look_help": [
-        "modern: smooth coloured bars, the bot's own icons, compact cards.",
+        "modern: coloured bars, the bot's own icons, compact cards.",
         "classic: the look before 1.3.0, arranged by the options below."
     ],
     "look": "modern",
+    "_bars_help": "The modern look's progress bars. emoji: the bot's own. text: ordinary characters.",
+    "bars": "emoji",
     "dashboard": {
         "name": "Your Plex Dashboard",
         "icon_url": "",

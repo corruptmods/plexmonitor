@@ -4,14 +4,16 @@
 
 A new look.
 
-- **Smooth, coloured progress bars** and one matching set of icons, drawn with
-  the bot's own emoji. It uploads those once, in the first minute or so after
-  the update; until then the bars look like before. Nothing is ever attached
+- **Coloured progress bars** and one matching set of icons, drawn with the
+  bot's own emoji. It uploads those once, in the first minute after the update;
+  until then the bars are plain. Nothing is ever attached
   to a message, and messages are edited no more often than they were.
 - **Compact stream cards**: title, who's watching, bar, time, and how it's
   playing.
 - **The dashboard** shows its numbers without boxes.
-- **Every card is the same width**, whatever its artwork, or without any.
+- **Every card is the same width**, whatever its artwork, or without any, and
+  made to fit phones as well as desktops.
+- Prefer plain bars? Set `"bars": "text"` in `data/config.json`.
 - **Prefer the old look?** Set `"look": "classic"` in `data/config.json`. It
   applies on the next refresh, with all its options as you left them.
 

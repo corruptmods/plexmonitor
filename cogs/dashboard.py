@@ -206,23 +206,19 @@ NBSP_PX = 4.45          # U+00A0 at 16px, from the width table
 THUMB_BOX_PX = 80.0
 SQUARE_ART_EXTRA_PX = THUMB_BOX_PX - THUMB_BOX_PX * 2 / 3
 GLYPH_SEGMENT_PX = 14.0
-# The modern look's stream cards, in the pixels Discord draws. Embed text is
-# 14px and an emoji 1.375 times that. A card is as wide as its bar line plus
-# its art, so the bar line ends in invisible padding that makes up for art
-# that is narrower than a square album cover, or missing: every card comes out
-# the same width with the same bar.
-BAR_TILES = 14
+# The modern look has to come out the same in every Discord app, and they
+# differ: in how wide a card is, in how they size emoji, in the font. So it
+# measures nothing and breaks no lines itself. A picture nobody can see gives
+# every card one width, and each app wraps the text to fit.
+#
+# A phone leaves about 200px beside a poster (300 inside the card, less 96 for
+# the art), and an emoji is 19 to 22px wide: seven, and the percentage after
+# them, always fit on one line there.
+BAR_TILES = 7
 TILE_PX = 14 * 1.375
-PAD_PX = 3.7                    # a no-break space at 14px
-THUMB_MARGIN_PX = 16.0
-DOWNLOAD_TILES = 10
-# util/textwidth.py measures text at 16px.
-MEASURED_AT = 16 / 14
-SMALL_PX = 13 * MEASURED_AT     # "-# " text, in the same measure
-# Not a space, but draws nothing. A line of only emoji is drawn with bigger
-# ones by some clients, and a line's trailing spaces are dropped; this ends
-# the line with something that is neither.
-BLANK = "\u2800"
+# Loaded by its address, like a poster, so nothing is ever uploaded for it.
+WIDTH_URL = ("https://raw.githubusercontent.com/corruptmods/plexmonitor/"
+             "main/assets/width.png")
 # Stands in for a poster nobody has. Loaded by its address like any poster,
 # so it's never uploaded with a message.
 NO_POSTER_URL = ("https://raw.githubusercontent.com/corruptmods/plexmonitor/"
@@ -860,7 +856,7 @@ class Dashboard(commands.Cog):
         emoji or style edit takes effect on the next refresh instead of
         waiting for a container restart.
         """
-        # "modern": smooth coloured bars and the bot's own icons, compact
+        # "modern": coloured bars and the bot's own icons, compact
         # stream cards, stats without boxes. It decides the layout itself, so
         # the options that arrange the older look don't apply to it.
         # "classic": the look before 1.3.0, with every option it had.
@@ -870,6 +866,9 @@ class Dashboard(commands.Cog):
                            "'modern'", look)
             look = "modern"
         self._modern = look == "modern"
+        # The modern look's bars: "emoji" (the bot's own) or "text" (▰▱).
+        self._emoji_bars = str(self.config.get("bars", "emoji")).lower() \
+            != "text"
         self.bar = ProgressBar(self.config.get("progress_bar"))
         # Transcoding streams may draw with their own style, so the bar can
         # carry the same amber the card border and the legend already use.
@@ -1201,7 +1200,7 @@ class Dashboard(commands.Cog):
         ) and not self.config.get("dashboard", {}).get("icon_url")
 
         cards = self.config.get("stream_cards", {})
-        # The modern look attaches no pictures of its own.
+        # The modern look attaches no pictures of its own (see WIDTH_URL).
         self._bar_images = (bool(cards.get("bar_image", False))
                             and cardimage.AVAILABLE and not self._modern)
         # The dashboard's full-width colour strip. One file, re-uploaded only
@@ -2027,16 +2026,23 @@ class Dashboard(commands.Cog):
             logger.exception("Setting up the bot's emoji failed -- drawing "
                              "with ordinary characters")
 
-    def _smooth_bar(self, percent: Any, colour: str, tiles: int) -> str:
-        """The modern look's bar: the bot's own emoji, or characters of
-        about the same length while there are none."""
-        drawn = "" if self._plain_bars else \
-            self.bot_emoji.bar(percent, colour, tiles)
-        if drawn:
-            return drawn
-        segments = round(tiles * TILE_PX / GLYPH_SEGMENT_PX)
-        full = botemoji.filled(percent, segments)
-        return "▰" * full + "▱" * (segments - full)
+    def _modern_bar(self, percent: Any, colour: str) -> str:
+        """The modern look's bar and its percentage: the bot's own emoji, or
+        ordinary characters of about the same length.
+
+        The percentage is never left out. A line of nothing but emoji is
+        drawn with bigger ones by some apps, and phones kept changing their
+        mind between two updates; only real text on the line stops it.
+        """
+        value = percent if isinstance(percent, (int, float)) else 0
+        done = max(0, min(100, int(value))) if value == value else 0
+        drawn = "" if self._plain_bars or not self._emoji_bars else \
+            self.bot_emoji.bar(percent, colour, BAR_TILES)
+        if not drawn:
+            segments = round(BAR_TILES * TILE_PX / GLYPH_SEGMENT_PX)
+            full = botemoji.filled(percent, segments)
+            drawn = "▰" * full + "▱" * (segments - full)
+        return f"{drawn} {done}%"
 
     @staticmethod
     def _visible_len(text: str) -> int:
@@ -2339,8 +2345,7 @@ class Dashboard(commands.Cog):
         return "" if self.title_wrap == "wrap" else "### "
 
     def _wrap_headline(self, title: str, suffix: str = "",
-                       prefix: str = "", line_prefix: str = "",
-                       budget: float = 0.0) -> str:
+                       prefix: str = "", line_prefix: str = "") -> str:
         """Break a card title so it never sets the embed's width.
 
         Measured against the bar, because the bar is the reference width
@@ -2353,9 +2358,8 @@ class Dashboard(commands.Cog):
             one = f"{prefix} {headline}".strip() if prefix else headline
             return f"{line_prefix}{one}"
         caps = bool(self.bar.cap_left) + bool(self.bar.cap_right)
-        budget = budget or self._bar_line_px(self.bar, self.bar.segments,
-                                             caps,
-                                             with_percent=self._bar_percent)
+        budget = self._bar_line_px(self.bar, self.bar.segments, caps,
+                                   with_percent=self._bar_percent)
         if self.title_wrap == "truncate":
             # Symmetry mode: every card gets exactly one heading line, so
             # the decision must be made at HEADING size. The wrap loop
@@ -2828,15 +2832,9 @@ class Dashboard(commands.Cog):
         # bar and three details, so every queued item became a tall slab.
         # The stat values can stay boxed while the queue stays compact.
         if self._modern:
-            shown = f"{100 if percent >= 100 else int(max(0.0, percent))}%"
-            how = [md(d) for d in detail]
-            first = how[:1] if (download.get("status")
-                                or download.get("timeleft")) else []
-            lines = [md(self._truncate(name)),
-                     self._smooth_bar(percent, "b", DOWNLOAD_TILES)
-                     + "  " + " · ".join([shown] + first)]
-            if how[len(first):]:
-                lines.append("-# " + " · ".join(how[len(first):]))
+            lines = [md(self._truncate(name)), self._modern_bar(percent, "b")]
+            if detail:
+                lines.append("-# " + " · ".join(md(d) for d in detail))
             return "\n".join(lines)
         boxed = self._downloads_boxed
         bar = self.bar.render(percent, show_percent=False, inline=not boxed)
@@ -3897,47 +3895,32 @@ class Dashboard(commands.Cog):
         return max(0, min(renderer.segments - 4,
                           round(SQUARE_ART_EXTRA_PX / pitch)))
 
-    def _compact_lines(self, session: Dict[str, Any],
-                       art_px: float) -> List[str]:
+    def _compact_lines(self, session: Dict[str, Any]) -> List[str]:
         """A stream card in the modern look: title, who, bar, time, how.
 
-        art_px is how wide Discord draws the card's art (0: none). What the
-        art leaves of the card's width is this text's column, and nothing
-        here may be wider than it, or this one card would stick out.
+        No line is broken or padded here; see BAR_TILES.
         """
-        esc = md
-        transcoding = session.get("decision") == "transcode"
-        colour = "a" if transcoding else "g"
-        paused = bool(session.get("paused"))
-        column = BAR_TILES * TILE_PX + THUMB_BOX_PX - art_px + (
-            0.0 if art_px else THUMB_MARGIN_PX)
-        budget = (column - 8.0) * MEASURED_AT
+        def one_line(text: Any, limit: int) -> str:
+            # Names people and their devices choose, among others.
+            return self._truncate(" ".join(str(text or "").split()), limit)
 
-        title, suffix = self._headline_parts(session)
+        colour = "a" if session.get("decision") == "transcode" else "g"
+        paused = bool(session.get("paused"))
         icon = self._emoji("paused" if paused else "playing")
         if icon and not icon.startswith("<"):       # not one they picked
             icon = self.bot_emoji.tag(
                 colour + ("hold" if paused else "play")) or icon
-        lines = [self._wrap_headline(title, suffix, icon,
-                                     line_prefix=self._card_heading,
-                                     budget=budget)]
+        title, suffix = self._headline_parts(session)
+        # The episode or year is what tells two apart, so it's never cut.
+        title = md(f"{one_line(title, 160)} {suffix.strip()}".strip())
+        lines = [f"{self._card_heading}{icon} **{title}**".strip()]
 
-        # Names people and their devices choose: kept to one line each.
-        user = textwidth.truncate(" ".join(str(self.user_mapping.get(
-            session.get("user", ""), session.get("user", "Unknown"))
-        ).split()), budget, bold=True)
-        who = f"**{esc(user)}**"
-        player = " ".join(
-            str(session.get("player") or "").split(".")[0].split())
-        room = budget - textwidth.px(f"{user} · ", bold=True)
-        if player and room > 40:
-            who += f" · {esc(textwidth.truncate(player, room))}"
-        lines.append(f"-# {who}")
+        user = session.get("user") or "Unknown"
+        who = f"**{md(one_line(self.user_mapping.get(user, user), 40))}**"
+        player = one_line(str(session.get("player") or "").split(".")[0], 30)
+        lines.append(f"-# {who}" + (f" · {md(player)}" if player else ""))
 
-        padding = round((column - BAR_TILES * TILE_PX) / PAD_PX)
-        lines.append(self._smooth_bar(session.get("progress", 0), colour,
-                                      BAR_TILES)
-                     + "\u00a0" * padding + BLANK)
+        lines.append(self._modern_bar(session.get("progress", 0), colour))
 
         timing = []
         length, offset = session.get("duration"), session.get("view_offset")
@@ -3952,30 +3935,23 @@ class Dashboard(commands.Cog):
                 milliseconds=length - offset)
             timing.append(f"ends {discord_timestamp(finish, 'R')}")
         if any(timing):
-            lines.append(" · ".join(t for t in timing if t))
+            lines.append("-# " + " · ".join(t for t in timing if t))
 
+        if str(session.get("media_type") or "").lower() == "track":
+            album = one_line(session.get("album"), 60)
+            year = str(session.get("year") or "").strip()
+            if album:
+                lines.append("-# " + md(album + (f" ({year})" if year
+                                                 else "")))
         how = TautulliClient.describe_playback(session)
         if not self.show_hw_encode:
             how = how.replace(" (HW)", "")
         if session.get("resolution") and "→" not in how:
             how += f" · {self._pretty_resolution(session['resolution'])}"
-        album = ""
-        if str(session.get("media_type") or "").lower() == "track":
-            album = " ".join(str(session.get("album") or "").split())
-            year = str(session.get("year") or "").strip()
-            album = textwidth.truncate(
-                album, budget - (textwidth.px(f" ({year})") if year else 0),
-                size=SMALL_PX) + (f" ({year})" if album and year else "")
-        def fits(text: str) -> bool:
-            return textwidth.px(text, size=SMALL_PX) <= budget
-        parts = [how.replace(" · ", ", "),
-                 format_bitrate(session.get("bitrate"))]
-        rest = " · ".join(p for p in parts if p)
-        if album and fits(f"{album} · {rest}"):
-            details = [f"{album} · {rest}"]
-        else:
-            details = [album] + ([rest] if fits(rest) else parts)
-        lines += [f"-# {esc(line)}" for line in details if line]
+        lines.append("-# " + md(" · ".join(
+            part for part in (how.replace(" · ", ", "),
+                              format_bitrate(session.get("bitrate")))
+            if part)))
         return lines
 
     def _card_lines(self, session, index: int, posters) -> List[str]:
@@ -4080,7 +4056,6 @@ class Dashboard(commands.Cog):
                 bool(art) and not isinstance(art, Exception))
             show_blank = (not has_art and self._artwork != "off"
                           and bool(self._placeholder_url))
-            square = str(session.get("media_type") or "").lower() == "track"
             trim = self._square_art_trim(session) if has_art else 0
             renderers = list({id(self.bar): self.bar,
                               id(self.bar_transcode): self.bar_transcode}
@@ -4089,10 +4064,7 @@ class Dashboard(commands.Cog):
                 renderer.segments -= trim
             try:
                 if self._modern:
-                    lines = self._compact_lines(
-                        session, 0.0 if not (has_art or show_blank)
-                        else THUMB_BOX_PX if has_art and square
-                        else THUMB_BOX_PX * 2 / 3)
+                    lines = self._compact_lines(session)
                 else:
                     lines = self._card_lines(session, index, posters)
             finally:
@@ -4101,6 +4073,8 @@ class Dashboard(commands.Cog):
 
             card = discord.Embed(description="\n".join(lines), colour=colour)
 
+            if self._modern:
+                card.set_image(url=WIDTH_URL)
             if show_blank:
                 card.set_thumbnail(url=self._placeholder_url)
             if self._artwork == "off":

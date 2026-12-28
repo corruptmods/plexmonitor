@@ -2,7 +2,7 @@
 
 Discord lets a bot own emoji (an "application emoji"), usable anywhere it
 posts, with nothing to upload to a server. The modern look draws with them,
-so a smooth, coloured progress bar is plain text in the message: moving it
+so a coloured progress bar is plain text in the message: moving it
 costs no more than changing a number, and no picture is ever attached.
 
 They are uploaded once, the first time the bot runs with them, slowly and in
@@ -10,12 +10,10 @@ the background; after that every start only reads the list. Until they are
 all there (or if Discord refuses them) callers get "" and draw with ordinary
 characters instead.
 
-A bar is a row of square tiles that join up. Each tile shows an empty, half
-or full stretch of it, and knows whether it is an end:
-
-  p<colour><place><fill>   place l/m/r; fill 1 (half), 2 (full, the bar's tip
-                           is here), 3 (full, the bar goes on)
-  px<place>0               empty (the same for every colour)
+A bar is a row of identical pills, each empty, half full or full: px0,
+p<colour>1 and p<colour>2. They keep a small gap on purpose. A bar drawn as one solid line shows faint
+seams wherever two emoji meet, on any screen whose scale isn't a whole number,
+and no picture can prevent that; with gaps there is nothing to join up.
 
 Names are short because Discord counts the whole <:name:id> tag towards the
 6000 characters a message may hold. Changing how one looks needs a new
@@ -52,34 +50,27 @@ TRACK = (128, 132, 142, 90)
 SIZE = 96                       # as uploaded; Discord draws them at ~22px
 SCALE = 4                       # drawn this much bigger, then shrunk
 BAR = 0.36                      # the bar's height, as part of a tile
-# Between two uploads. There are about thirty, once, and nothing waits for
+GAP = 0.10                      # between two pills, likewise
+# Between two uploads. There are about a dozen, once, and nothing waits for
 # them, so there is no reason to hurry Discord.
 UPLOAD_GAP = 2.0
 RETRY_AFTER = 1800.0
 RETRIES = 5
 
 
-def _tile(colour: Optional[Tuple[int, int, int]], place: str, fill: int):
+def _tile(colour: Optional[Tuple[int, int, int]], fill: int):
     big = SIZE * SCALE
-    height = round(big * BAR)
-    top = (big - height) // 2
+    height, gap = big * BAR, big * GAP
+    top = (big - height) / 2
+    box = [gap / 2, top, big - gap / 2, top + height]
     image = Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    # Shapes run past the tile's edge where the bar goes on, so neighbours
-    # meet without a gap.
-    left = 0 if place == "l" else -big
-    right = big if place == "r" else big * 2
-
-    def pill(x0: int, x1: int, ink) -> None:
-        # On its own layer: drawing straight onto the picture would replace
-        # what is under a see-through colour rather than cover it.
-        layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
-        ImageDraw.Draw(layer).rounded_rectangle(
-            [x0, top, x1 - 1, top + height - 1], radius=height // 2, fill=ink)
-        image.alpha_composite(layer)
-    pill(left, right, TRACK)
+    ImageDraw.Draw(image).rounded_rectangle(box, radius=height / 2,
+                                            fill=TRACK)
     if colour and fill:
-        end = {1: big // 2, 2: big, 3: big * 2}[fill]
-        pill(left, min(end, right), (*colour, 255))
+        full = Image.new("RGBA", image.size, (0, 0, 0, 0))
+        ImageDraw.Draw(full).rounded_rectangle(box, radius=height / 2,
+                                               fill=(*colour, 255))
+        image.paste(full.crop((0, 0, big * fill // 2, big)), (0, 0))
     return image
 
 
@@ -132,13 +123,10 @@ def _png(image) -> bytes:
 def names() -> Dict[str, tuple]:
     """Every emoji the bot needs: name -> how to draw it."""
     wanted: Dict[str, tuple] = {}
-    for place in "lmr":
-        wanted[f"{PREFIX}x{place}0"] = (_tile, None, place, 0)
-        for key, colour in COLOURS.items():
-            # The last tile has nothing after it to go on to.
-            for fill in ((1, 2) if place == "r" else (1, 2, 3)):
-                wanted[f"{PREFIX}{key}{place}{fill}"] = (
-                    _tile, colour, place, fill)
+    wanted[f"{PREFIX}x0"] = (_tile, None, 0)
+    for key, colour in COLOURS.items():
+        for fill in (1, 2):
+            wanted[f"{PREFIX}{key}{fill}"] = (_tile, colour, fill)
     for key in ("g", "a"):
         wanted[f"{PREFIX}{key}play"] = (_play, COLOURS[key])
         wanted[f"{PREFIX}{key}hold"] = (_pause, COLOURS[key])
@@ -163,17 +151,9 @@ class BotEmoji:
         """A bar of `tiles` tiles, or "" if not ready."""
         if not self.ready or tiles < 2:
             return ""
-        halves = filled(percent, tiles * 2)
-        out = []
-        for index in range(tiles):
-            place = "l" if index == 0 else "r" if index == tiles - 1 else "m"
-            left = halves - index * 2
-            if left <= 0:
-                out.append(self.tag(f"x{place}0"))
-            else:
-                fill = min(left, 2 if place == "r" else 3)
-                out.append(self.tag(f"{colour}{place}{fill}"))
-        return "".join(out)
+        full, half = divmod(filled(percent, tiles * 2), 2)
+        return (self.tag(f"{colour}2") * full + self.tag(f"{colour}1") * half
+                + self.tag("x0") * (tiles - full - half))
 
     async def sync(self, client: discord.Client) -> None:
         """Read the bot's emoji, and upload the ones it lacks. Never raises;
