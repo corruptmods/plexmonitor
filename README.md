@@ -1,36 +1,49 @@
 # PlexMonitor
 
 A Discord bot for your Plex server. It keeps a live status dashboard in a channel,
-shows who's watching what, and lets your friends request movies and shows through
-Seerr — with an optional AI assistant for "what should I watch?" questions.
+shows who's watching what, and lets your friends request movies, shows and music
+through Seerr — with an optional AI assistant for "what should I watch?" questions.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/dashboard.png" alt="The status dashboard: online, streams, bandwidth, uptime, library counts, downloads and reliability"></td>
-    <td width="50%"><img src="docs/images/streams.png" alt="Stream cards: one per stream with poster, time left, direct play or transcode, bandwidth and progress"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Status dashboard</b></td>
-    <td align="center"><b>Stream cards</b></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="docs/images/panel.png" alt="The request panel with Request, Ask AI and Report a problem buttons"></td>
-    <td width="50%"><img src="docs/images/now-on-plex.png" alt="Now on Plex posts with poster, summary, who requested it, and Watch on Plex and Open in Seerr buttons"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Request panel</b></td>
-    <td align="center"><b>"Now on Plex" posts</b></td>
+    <td width="50%" valign="top">
+      <p align="center"><b>Status dashboard</b></p>
+      <img src="docs/images/dashboard.png" alt="The status dashboard: online, an icon for each stream, bandwidth, a graph of the last 24 hours, library counts, downloads with progress bars, recently finished downloads, uptime, and the artwork of the latest addition">
+      <p align="center"><b>Request panel</b></p>
+      <img src="docs/images/panel.png" alt="The request panel with Request, Ask AI and Report a problem buttons">
+    </td>
+    <td width="50%" valign="top">
+      <p align="center"><b>Stream cards</b></p>
+      <img src="docs/images/streams.png" alt="Stream cards: one per stream with its poster or album cover, who is watching and on what, a coloured progress bar, time left, and direct play or transcode">
+      <p align="center"><b>"Now on Plex" posts</b></p>
+      <img src="docs/images/now-on-plex.png" alt="Now on Plex posts for a show and an album, with artwork, who requested it, and buttons to open it in Plex and Seerr">
+    </td>
   </tr>
 </table>
+
+<sub>Drawn from the bot's own messages, with made-up titles, names and artwork.</sub>
 
 ## Features
 
 - **Live dashboard.** One message that stays up to date: online or offline,
-  active streams and bandwidth, library counts, uptime, downloads in progress
-  and recently finished, and reliability over 24 hours, 7 days and 30 days.
-- **Stream cards.** One card per stream, with the poster, a progress bar, the
-  player, and whether it's direct playing or transcoding (and why). The cards
-  can sit under the dashboard or in a channel of their own.
+  who's streaming and how much bandwidth it takes, library counts, uptime, and
+  reliability over 24 hours, 7 days and 30 days.
+- **24-hour graph.** How many streams ran at once over the last day, and when
+  it peaked. Tautulli's history fills it in from the first start.
+- **Latest addition.** The newest arrival, with its artwork, at the bottom of
+  the dashboard.
+- **Stream cards.** One card per stream: movies and shows with their poster,
+  music with its album cover. Each has a coloured progress bar, who's watching
+  and on what, when it ends, and whether it's direct playing or transcoding
+  (and why). The cards can sit under the dashboard or in a channel of their own.
+- **Made for phones too.** Everything is laid out to read the same on phone,
+  desktop and web. Prefer the original, boxed look? It's one setting:
+  [`"look": "classic"`](SETUP.md#look).
+- **Easy on Discord's limits.** The bars, icons and graph are text and the
+  bot's own emoji, and artwork can be loaded by link instead of uploaded
+  ([`stream_cards.artwork`](SETUP.md#stream-cards-channel)). The bot edits a
+  message only when something on it changed, plus a check-in every few minutes,
+  and slows down by itself if Discord asks it to.
 - **Instant updates.** With Tautulli's webhook, the dashboard refreshes within
   seconds when someone presses play, pause or stop.
 - **Real uptime.** Uptime is tracked across restarts, and the bot can read your
@@ -38,13 +51,16 @@ Seerr — with an optional AI assistant for "what should I watch?" questions.
 - **Downloads.** What your download clients are doing (SABnzbd, NZBGet,
   qBittorrent, Transmission, Deluge or rTorrent, as many as you use), and why
   something isn't moving: paused, queued, a torrent with no peers. Plus what
-  Radarr and Sonarr just imported, under their proper titles.
+  Radarr and Sonarr just imported, under their proper titles, with a show's
+  episodes together on one line.
 - **Request panel.** A pinned message with a **Request** button. Type a title
   to see whether it's already on Plex, then request it in one tap: a whole show
   or just the seasons you want. Requests go through Seerr as the person
-  asking, so their own permissions, quotas and auto-approval apply.
+  asking, so their own permissions, quotas and auto-approval apply. With
+  Seerr AI's music turned on, albums and artists can be requested too.
 - **"Now on Plex" posts.** When a request becomes available, the bot posts it
-  with the poster, a **Watch on Plex** button, and who asked for it.
+  with the poster or album cover, a **Watch on Plex** or **Listen on Plex**
+  button, and who asked for it.
 - **Report a problem.** A button on the panel (or `/issue`) files a Seerr
   issue for something on Plex that won't play, has bad sound or subtitles, or
   is missing episodes. With Seerr AI, most of these fix themselves, and music
@@ -74,8 +90,8 @@ Optional:
 
 - [Seerr](https://github.com/seerr-team/seerr) for requests, `/issue` and
   "Now on Plex" posts. [Seerr AI](https://github.com/corruptmods/seerrai)
-  isn't required: it only adds its own AI answers, `/recap`, and automatic
-  fixes for reported problems. With plain
+  isn't required: it only adds its own AI answers, `/recap`, music requests,
+  and automatic fixes for reported problems. With plain
   Seerr the assistant uses the bot's own AI model, if you give it one.
 - Any of SABnzbd, NZBGet, qBittorrent, Transmission, Deluge or rTorrent,
   plus Radarr and Sonarr, for downloads
@@ -133,7 +149,7 @@ services:
 ```
 
 Then `docker compose up -d`. To update: `docker compose pull && docker compose
-up -d`. Use a version tag (for example `:1.0.0`) instead of `:latest` to stay
+up -d`. Use a version tag (for example `:1.3.1`) instead of `:latest` to stay
 on one release.
 
 ## Commands
