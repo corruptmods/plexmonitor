@@ -47,8 +47,10 @@ from util.formatting import (
 )
 from util import arr as arrapi
 from util import botemoji
+from util import busy
 from util import cardimage
 from util import coverart
+from util import statuscard
 from util import textwidth
 from util.seerr import SeerrError, summarize as seerr_summarize
 from util.kuma import KumaClient
@@ -63,7 +65,7 @@ logger = logging.getLogger("plexmonitor.dashboard")
 
 # Bumped on every code change. Shown in the embed footer and logged at
 # startup, so "is my new code actually running?" is answered by looking.
-BUILD = "v1.3.0"
+BUILD = "v1.3.1"
 # Longest the bot's status goes without being re-sent (see _sync_presence).
 PRESENCE_REFRESH = 15 * 60.0
 # Shortest gap between two status changes.
@@ -216,6 +218,12 @@ GLYPH_SEGMENT_PX = 14.0
 # them, always fit on one line there.
 BAR_TILES = 7
 TILE_PX = 14 * 1.375
+# The dashboard, likewise: up to five stream icons share a line with the
+# figures, and ten have one of their own.
+ICONS_BESIDE = 5
+ICONS_PER_LINE = 10
+# The dashboard's text, as part of the 4096 characters a description holds.
+BODY_LIMIT = 4000
 # Loaded by its address, like a poster, so nothing is ever uploaded for it.
 WIDTH_URL = ("https://raw.githubusercontent.com/corruptmods/plexmonitor/"
              "main/assets/width.png")
@@ -558,6 +566,8 @@ class Dashboard(commands.Cog):
         self._recent_cache = None
         self._recent_cache_at = 0.0
         self._recent_pending = None
+        self._busy = busy.BusyHistory(os.path.join(self.data_dir,
+                                                   "busy.json"))
         # session_key -> (view_offset_ms, monotonic_at, was_paused)
         self._seek_positions: Dict[str, tuple] = {}
         self._seek_serial = 0
@@ -941,6 +951,8 @@ class Dashboard(commands.Cog):
         # Size is the least useful column here: the panel answers
         # "did it land, and when", and a byte count answers neither.
         self.recent_show_size = bool(recent.get("show_size", False))
+        # The newest one's artwork, at the bottom of the modern dashboard.
+        self.recent_artwork = bool(recent.get("artwork", True))
         # Only list what Radarr/Sonarr confirmed as IMPORTED. Falls back to
         # SAB history + the queue ledger when no *arr is configured.
         self.recent_require_import = bool(recent.get("require_import", True))
@@ -1206,8 +1218,8 @@ class Dashboard(commands.Cog):
         # The dashboard's full-width colour strip. One file, re-uploaded only
         # when Plex flips online/offline -- so it is independent of the card
         # bars and stays on even when those are text.
-        self._width_strip = bool(
-            cards.get("width_strip", True)) and cardimage.AVAILABLE
+        self._width_strip = (bool(cards.get("width_strip", True))
+                             and cardimage.AVAILABLE and not self._modern)
         # Per-card transparent width anchor. Discord sizes an embed to its
         # image, so an anchor on every card makes every card identical --
         # which is what the rendered bars used to do for free. It costs a
@@ -1469,6 +1481,8 @@ class Dashboard(commands.Cog):
             # Global gate over plex_sections.*.show_episodes: off hides the
             # Episodes / Tracks column for every library.
             "episodes": bool(panels.get("episodes", True)),
+            # The modern look's graph of the last 24 hours.
+            "graph": bool(panels.get("graph", True)),
             "all_time_uptime": bool(panels.get("all_time_uptime", False)),
             "response": bool(panels.get("response", False)),
             "bot_uptime": bool(panels.get("bot_uptime", False)),
@@ -1484,11 +1498,8 @@ class Dashboard(commands.Cog):
         }
 
         if self._modern:
-            self.stats_style = "fields"
+            self.stats_style = "subtext"
             self.stats_in_author = False
-            self.section_titles = self.section_divider = False
-            self._compact = self._tight = False
-            self._stat_columns = 3
 
     def _maybe_reload_config(self) -> None:
         """Hot-reload config.json if it changed since the last tick."""
@@ -2008,11 +2019,12 @@ class Dashboard(commands.Cog):
         """Look up a configured emoji. Missing or blank means 'render nothing'."""
         configured = self.config.get("emoji", {})
         value = str(configured.get(key, DEFAULT_EMOJI.get(key, "")) or "")
+        if self._modern and value and key in ("online", "offline"):
+            # One set of icons: the flat dot goes with the rest.
+            return self.bot_emoji.tag(
+                "_on" if key == "online" else "_off") or value
         if self._modern and value and not value.startswith("<"):
             # Someone's own custom emoji stays; the standard ones make way.
-            if key in ("online", "offline"):
-                own = self.bot_emoji.tag("_on" if key == "online" else "_off")
-                return own or value
             if key in ("idle", "queue_speed"):
                 return ""
         return value
@@ -2083,7 +2095,7 @@ class Dashboard(commands.Cog):
         straight left edge instead of a ragged one made of glyphs with
         different widths.
         """
-        emoji = "" if self._modern else self._emoji(key)
+        emoji = self._emoji(key)
         if not emoji:
             return text.strip()
         if self.label_emoji_suffix:
@@ -2126,8 +2138,6 @@ class Dashboard(commands.Cog):
                    Heavier, more separation.
         "plain" -- bold text, no container.
         """
-        if self._modern:
-            return str(value)            # _add_stat makes it the big line
         if self.field_style == "boxed":
             return f"```{value}```"
         if self.field_style == "plain":
@@ -2831,11 +2841,6 @@ class Dashboard(commands.Cog):
         # value and the box costs nothing; a boxed download is a name, a
         # bar and three details, so every queued item became a tall slab.
         # The stat values can stay boxed while the queue stays compact.
-        if self._modern:
-            lines = [md(self._truncate(name)), self._modern_bar(percent, "b")]
-            if detail:
-                lines.append("-# " + " · ".join(md(d) for d in detail))
-            return "\n".join(lines)
         boxed = self._downloads_boxed
         bar = self.bar.render(percent, show_percent=False, inline=not boxed)
         pct = f"{int(max(0.0, min(100.0, percent))) if percent < 100 else 100}%"
@@ -2929,6 +2934,9 @@ class Dashboard(commands.Cog):
                                     time.monotonic() - held[0])
 
             self.state.update(online)
+            if activity is not None:
+                self._busy.note(len(activity.get("sessions") or []),
+                                time.time())
 
             libraries = await self._fetch_libraries() if online else self._library_cache
             uptime = await self._fetch_uptime()
@@ -3043,8 +3051,7 @@ class Dashboard(commands.Cog):
                 # what they add up to. Response time moved down beside the
                 # uptime figures, which is the health block.
                 self._pending_stats.append(
-                    (self._label("bandwidth", "Bandwidth" if self._modern
-                                 else "Total"),
+                    (self._label("bandwidth", "Total"),
                      format_bitrate((activity or {}).get("total_bandwidth", 0))
                      or "0 Mbps"))
             if live_row:
@@ -3088,7 +3095,8 @@ class Dashboard(commands.Cog):
                     if self.stats_style == "subtext" else bw_line.strip()
                 )
 
-        embed.description = "\n".join(lines)
+        if not self._modern:
+            embed.description = "\n".join(lines)
 
         sessions = (activity or {}).get("sessions") or []
         self._stream_total = len(sessions)
@@ -3136,6 +3144,11 @@ class Dashboard(commands.Cog):
             self._recent_pending = (
                 await self._recent_items()
                 if (self.recent_enabled and self.recent_in_main) else None)
+        if self._modern:
+            await self._draw_modern(embed, f"{dot} {state}".strip(), online,
+                                    activity or {}, libraries, uptime,
+                                    downloads or {})
+        elif online:
             self._add_online_fields(embed, activity or {}, libraries, uptime, downloads)
         else:
             self._add_offline_fields(embed, uptime)
@@ -3185,6 +3198,278 @@ class Dashboard(commands.Cog):
             logger.warning("Trimmed an embed field to stay within Discord's 25-field limit")
         return embed
 
+    # ---------------------------------------------------- the modern dashboard
+
+    async def _fill_busy(self) -> None:
+        """The graph's first day, from Tautulli's history. In the background:
+        without it the graph fills up as the day goes by."""
+        for attempt in range(6):
+            if attempt:
+                await asyncio.sleep(600)
+            now = time.time()
+            # Tautulli goes by its own local date: two days always covers it.
+            after = datetime.fromtimestamp(now - 2 * 86400, tz=timezone.utc)
+            try:
+                rows = await self.tautulli.get_plays(f"{after:%Y-%m-%d}")
+            except TautulliError as exc:
+                logger.info("Tautulli's history isn't available for the "
+                            "24-hour graph yet: %s", exc)
+                continue
+            except Exception:
+                logger.warning("Reading Tautulli's history for the 24-hour "
+                               "graph failed", exc_info=True)
+                return
+            plays = busy.plays_from_tautulli(rows, now)
+            self._busy.fill(plays, now)
+            logger.info("24-hour graph filled from Tautulli: %d plays",
+                        len(plays))
+            return
+
+    async def _draw_modern(self, embed, heading: str, online: bool,
+                           activity, libraries, uptime, downloads) -> None:
+        """The whole dashboard as one text, and the picture under it."""
+        latest = self._latest_added() if online else None
+        body = self._modern_body(heading, online, activity, libraries,
+                                 uptime, downloads, latest)
+        if len(body) > BODY_LIMIT:
+            self._plain_bars = True        # emoji are long as text
+            try:
+                body = self._modern_body(heading, online, activity, libraries,
+                                         uptime, downloads, latest)
+            finally:
+                self._plain_bars = False
+        if len(body) > BODY_LIMIT:
+            body = body[:BODY_LIMIT].rsplit("\n", 1)[0] + "\n…"
+        embed.description = body
+        art = await self._latest_art(latest) if latest else ""
+        embed.set_image(url=art or WIDTH_URL)
+
+    def _modern_body(self, heading, online, activity, libraries, uptime,
+                     downloads, latest) -> str:
+        top = [f"# {heading}" if self.status_style == "big"
+               else f"**{heading}**"]
+        if online:
+            up = self._total_uptime_stat()
+            if up:
+                top.append(f"-# Up {up[1]}")
+        else:
+            down_for = self.state.downtime_seconds()
+            since = self.state.snapshot()["down_since"]
+            text = f"Down for {format_duration(down_for)}" if down_for \
+                else "Just went down"
+            if since:
+                text += f" · since {discord_timestamp(since, 't')}"
+            top.append(f"-# {text}")
+        parts = ["\n".join(top)]
+        if online:
+            parts.append(self._modern_streams(activity))
+        if self.panels["graph"]:
+            parts.append(self._modern_graph(activity if online else None))
+        if online:
+            sessions = activity.get("sessions") or []
+            if not self._card_sessions and not self.stream_cards["enabled"]:
+                parts.append("**Now Playing**\n" + (
+                    "\n".join(self._chunk_within_limit(
+                        [self._stream_line(s) for s in sessions],
+                        max_chunks=2)) or "-# Nothing playing right now"))
+            library = self._modern_library(libraries)
+            if library:
+                parts.append(f"**{md(self._titles['library'])}**\n{library}")
+            if self.panels["downloads"] and self._downloads_enabled():
+                parts.append(self._modern_queue(downloads))
+            if self._recent_pending is not None:
+                parts.append(self._modern_recent())
+        health = self._modern_uptime(uptime or {}, online)
+        if health:
+            parts.append(f"**Uptime**\n{health}")
+        if latest:
+            title, rest = statuscard.group_title(latest)
+            line = f"**{md(self._truncate(title))}**" \
+                + (f" {md(rest)}" if rest else "")
+            when = latest[0].get("completed")
+            if when:
+                line += f" · <t:{int(when)}:R>"
+            parts.append(f"**Latest added**\n{line}")
+        return "\n\n".join(p for p in parts if p)
+
+    @staticmethod
+    def _figure(number: str, what: str) -> str:
+        """"**5** streams", kept on one line."""
+        return f"**{number}** {what}".strip().replace(" ", "\u00a0")
+
+    def _speed(self, kbps: Any, what: str = "") -> str:
+        number, _, unit = (format_bitrate(kbps) or "0 Mbps").partition(" ")
+        return self._figure(number, f"{unit} {what}")
+
+    def _modern_streams(self, activity) -> str:
+        """Who is watching, one icon each: green for direct play, amber for
+        transcoding, two bars while paused."""
+        sessions = activity.get("sessions") or []
+        count = activity.get("count", len(sessions)) or 0
+        transcodes = activity.get("transcode_count", 0) or 0
+        figures = [self._figure(format_count(count),
+                                f"stream{'' if count == 1 else 's'}")]
+        if self.panels["direct_play"]:
+            figures.append(self._figure(
+                format_count(max(0, count - transcodes)), "direct"))
+        if self.panels["transcode_count"]:
+            figures.append(self._figure(format_count(transcodes),
+                                        "transcoding"))
+        if self.panels["bandwidth"]:
+            if self.panels["wan_lan"]:
+                figures += [self._speed(activity.get("wan_bandwidth"), "WAN"),
+                            self._speed(activity.get("lan_bandwidth"), "LAN")]
+            figures.append(self._speed(
+                activity.get("total_bandwidth"),
+                "total" if self.panels["wan_lan"] else ""))
+        text = " · ".join(figures)
+        kinds = sorted(("a" if s.get("decision") == "transcode" else "g",
+                        bool(s.get("paused"))) for s in sessions)
+        # Green first.
+        kinds.sort(key=lambda kind: kind[0] != "g")
+        icons = [self.bot_emoji.tag(f"{colour}{'hold' if paused else 'play'}")
+                 for colour, paused in kinds]
+        if not icons or not all(icons) or self._plain_bars:
+            return text
+        if len(icons) <= ICONS_BESIDE:
+            return f"{''.join(icons)} {text}"
+        # A line of their own, never without words: see _modern_bar.
+        more = len(icons) - ICONS_PER_LINE
+        return (f"{text}\n{''.join(icons[:ICONS_PER_LINE])} "
+                + (f"+{more}" if more > 0 else "live"))
+
+    def _modern_graph(self, activity) -> str:
+        now = time.time()
+        heights = busy.levels(self._busy.columns(now))
+        drawn = "" if self._plain_bars or not self._emoji_bars \
+            else self.bot_emoji.chart(heights)
+        if not drawn:
+            drawn = "".join("▁▂▄▆█"[h] for h in heights)
+        title = "**Last 24 hours**"
+        peak = self._busy.peak(now)
+        if peak:
+            title += f" · peak {peak[0]} at <t:{peak[1]}:t>"
+        count = len((activity or {}).get("sessions") or [])
+        return f"{title}\n{drawn} {count} now"
+
+    def _modern_library(self, libraries) -> str:
+        figures = []
+        for library in self._ordered_libraries(libraries or []):
+            config = self._section_config(library["name"])
+            if config is None:
+                continue
+            figures.append(self._figure(
+                format_count(library["count"]),
+                md(str(config.get("display_name", library["name"])))))
+            if (library.get("child_count") and self.panels["episodes"]
+                    and config.get("show_episodes",
+                                   library["type"] in ("show", "artist"))):
+                figures.append(self._figure(
+                    format_count(library["child_count"]),
+                    "Tracks" if library["type"] == "artist" else "Episodes"))
+        return " · ".join(figures)
+
+    def _modern_queue(self, downloads) -> str:
+        queue = downloads.get("downloads") or []
+        away = ", ".join(downloads.get("unreachable") or [])
+        title = "**Downloading**"
+        if not queue:
+            return f"{title}\n-# " + (f"Can't reach {md(away)}" if away
+                                      else "Queue is empty")
+        total = downloads.get("queued_total") or len(queue)
+        if total > len(queue):
+            title += f" · {total}, showing {len(queue)}"
+        elif total > 1:
+            title += f" · {total}"
+        # One job moving already shows the speed beside it.
+        told = sum(1 for job in queue if job.get("speed")) == 1
+        if self.panels["queue_speed"] and downloads.get("speed") and not told:
+            title += f" · {md(downloads['speed'])} total"
+        if self.panels["total_space"] and downloads.get("diskspacetotal1"):
+            title += f" · {md(downloads['diskspacetotal1'])} disk"
+        cog = self._downloads_cog()
+        clean = getattr(cog, "clean_name", str)
+        body = statuscard.queue_lines(
+            queue, lambda name: self._truncate(clean(name)),
+            lambda percent: self._modern_bar(percent, "b"), md)
+        return f"{title}\n{body}" + (
+            f"\n-# Can't reach {md(away)}" if away else "")
+
+    def _modern_recent(self) -> str:
+        done, note = self._recent_pending
+        title = f"**{md(self.recent_title)}**"
+        if not done:
+            return f"{title}\n-# {md(note or 'Nothing finished recently')}"
+        lines = []
+        for group in statuscard.group_shows(done)[: self.recent_limit]:
+            name, rest = statuscard.group_title(group)
+            line = f"**{md(self._truncate(name))}**" \
+                + (f" {md(rest)}" if rest else "")
+            if self.recent_show_size and len(group) == 1 \
+                    and group[0].get("size"):
+                line += f" · {md(group[0]['size'])}"
+            newest, oldest = (self._ago(group[i].get("completed"))
+                              for i in (0, -1))
+            if newest:
+                line += f" · {newest}" + (
+                    f" to {oldest}" if oldest and oldest != newest else "")
+            lines.append(line)
+        return title + "\n" + "\n".join(lines)
+
+    def _modern_uptime(self, uptime, online: bool) -> str:
+        figures = []
+
+        def add(value, what, unit="%"):
+            try:
+                number = f"{float(value):.2f}".rstrip("0").rstrip(".")
+            except (TypeError, ValueError):
+                return
+            figures.append(self._figure(number + unit, what))
+        if self.panels["reliability"] or not online:
+            for window in ("24h", "7d", "30d"):
+                add(uptime.get(f"uptime_{window}"), window)
+        if online and self.panels["all_time_uptime"]:
+            add(uptime.get("uptime_1y"), "all time")
+        if online and self.panels["response"]:
+            add(uptime.get("response_ms"), "response", " ms")
+        if online and self.panels["bot_uptime"]:
+            figures.append(f"bot started "
+                           f"{discord_timestamp(self._started_at, 'R')}")
+        if online and self.panels["last_downtime"]:
+            down, up = self.state.last_down, self.state.up_since
+            seconds = (up - down).total_seconds() if down and up else 0
+            figures.append(
+                "last outage " + (format_duration(seconds) if seconds > 0
+                                  else discord_timestamp(down, "R") if down
+                                  else "none recorded"))
+        return " · ".join(figures)
+
+    def _latest_added(self) -> Optional[List[Dict[str, Any]]]:
+        """The newest import, with whatever of the same show came with it."""
+        if not self.recent_artwork or not (self._recent_pending or [None])[0]:
+            return None
+        return statuscard.group_shows(self._recent_pending[0],
+                                      statuscard.TOGETHER)[0]
+
+    async def _latest_art(self, latest) -> str:
+        """Its wide artwork's public address, or "". Discord loads it, as it
+        does the posters: nothing is uploaded."""
+        if self._artwork == "off":
+            return ""
+        item = latest[0]
+        if item.get("art"):
+            return item["art"]
+        for client in self._arr:
+            if client.enabled and client.kind == item.get("source"):
+                try:
+                    art = await client.wide_art_for(item.get("title_id"))
+                except Exception:
+                    logger.debug("Artwork lookup failed", exc_info=True)
+                    continue
+                if art:
+                    return art
+        return ""
+
     def _add_online_fields(self, embed, activity, libraries, uptime, downloads) -> None:
         """Inline columns give the embed its width -- Discord sizes an embed
         to its content, and a single narrow column lets it collapse. The old
@@ -3231,7 +3516,7 @@ class Dashboard(commands.Cog):
                 hidden += 1
                 continue
             label = config.get("display_name", library["name"])
-            emoji = "" if self._modern else config.get("emoji", "")
+            emoji = config.get("emoji", "")
             self._add_stat(embed, self._nowrap(f"{emoji} {label}".strip()),
                            self._gap(self._box(format_count(library["count"]))))
             shown += 1
@@ -3297,28 +3582,20 @@ class Dashboard(commands.Cog):
             unreachable = ", ".join(downloads.get("unreachable") or [])
             if queue:
                 total_queued = downloads.get("queued_total") or len(queue)
-                # The bot's emoji take up a field's room fast: a few of them.
-                *before, body = self._chunk_within_limit(
-                    [self._download_line(d) for d in queue],
-                    "\n" if self._modern else "\n\n",
-                    max_chunks=3 if self._modern else 1)
+                body = self._chunk_within_limit(
+                    [self._download_line(d) for d in queue], max_chunks=1)[0]
                 tail: List[str] = []
                 if unreachable:
                     # Without this the count reads as complete.
                     tail.append(f"can't reach {unreachable}")
-                # One job moving already shows the speed beside it.
-                told = self._modern and sum(
-                    1 for d in queue if d.get("speed")) == 1
-                if self.panels["queue_speed"] and downloads.get("speed") \
-                        and not told:
+                if self.panels["queue_speed"] and downloads.get("speed"):
                     tail.append(f"{self._emoji('queue_speed')} `{downloads['speed']}` total".strip())
                 if self.panels["total_space"] and downloads.get("diskspacetotal1"):
                     tail.append(f"`{downloads['diskspacetotal1']}` disk")
                 if tail:
                     # The body is already packed to the field budget, so the
                     # tail has to be accounted for rather than just appended.
-                    suffix = ("\n-# " if self._modern else "\n") \
-                        + " · ".join(tail)
+                    suffix = "\n" + " · ".join(tail)
                     room = FIELD_LIMIT - self.GAP_ALLOWANCE - len(suffix)
                     if len(body) > room:
                         body = body[: max(0, room - 1)].rstrip() + "…"
@@ -3326,15 +3603,8 @@ class Dashboard(commands.Cog):
                 heading = (f"Downloading — {total_queued}"
                            + (f" (showing {len(queue)})"
                               if total_queued > len(queue) else ""))
-                if before:
-                    self._titled_field(embed, "downloading", heading,
-                                       before[0])
-                    for part in before[1:] + [self._gap(body)]:
-                        embed.add_field(name="\u200b", value=part,
-                                        inline=False)
-                else:
-                    self._titled_field(embed, "downloading", heading,
-                                       self._gap(body))
+                self._titled_field(embed, "downloading", heading,
+                                   self._gap(body))
             elif unreachable:
                 # Not "Queue is empty": nobody knows that right now.
                 self._titled_field(
@@ -3446,15 +3716,6 @@ class Dashboard(commands.Cog):
             if uptime.get(key) is not None
         ]
         self._begin_stats()
-        if self._modern:
-            for label, value in available:
-                number, unit = label[:-1], label[-1]
-                self._add_stat(
-                    embed, self._nowrap(f"Last {number} "
-                                        f"{'hours' if unit == 'h' else 'days'}"),
-                    f"{value:.2f}".rstrip("0").rstrip(".") + "%")
-            self._pad_row(embed)
-            return
         for label, value in available:
             # Built through _label like every other stat, so the emoji lands
             # on the configured side instead of always leading.
@@ -3466,7 +3727,7 @@ class Dashboard(commands.Cog):
 
     def _add_legend(self, embed) -> None:
         """One subtext line decoding the colors: dots and bar fills."""
-        if self._modern or not self.panels.get("legend", True):
+        if not self.panels.get("legend", True):
             return
         parts = [
             f"{self._emoji('online')} Online",
@@ -3581,23 +3842,13 @@ class Dashboard(commands.Cog):
         self._compact_parts = []
 
     def _add_stat(self, embed, name: str, value: str) -> None:
-        """One inline stat, honouring stat_columns. The modern look puts the
-        number on top, in the field's name, and what it is under it.
+        """One inline stat, honouring stat_columns.
 
         Discord always packs three inline fields per row and offers no
         column control, so two-column mode is produced by slipping a blank
         field in after every pair -- the blank takes the third slot and the
         row breaks where we want it.
         """
-        if self._modern:
-            value = value.replace("\n\u200b", "").strip("*` ")
-            # A field's name shows a <t:...> as typed, so a live time is
-            # written out.
-            stamp = _re.fullmatch(r"<t:(\d+):R>", value)
-            if stamp:
-                value = format_duration(max(0.0, time.time()
-                                            - int(stamp[1])))
-            name, value = value or "–", f"-# {md(name)}"
         if self._compact:
             # Strip the box so a run of them reads as one line rather than
             # a row of pills.
@@ -4148,6 +4399,8 @@ class Dashboard(commands.Cog):
         if self._modern and not self._emoji_started:
             self._emoji_started = True
             self._track(self._ready_emoji())
+            if self.tautulli:
+                self._track(self._fill_busy())
         embed = await self.build_embed(use_cache=use_cache)
         cards, desired = await self._build_stream_cards()
         if self._modern and self.bot_emoji.ready:
@@ -4689,7 +4942,11 @@ class Dashboard(commands.Cog):
                     # resolution context for attachment:// references.
                     await asyncio.wait_for(do_edit(
                         embeds=embeds,
-                        attachments=list(message.attachments),
+                        # The modern look drops what it no longer shows: the
+                        # line of colour the dashboard used to end with.
+                        attachments=[a for a in message.attachments
+                                     if not self._modern
+                                     or a.filename in self._keep_names],
                         view=view,
                     ), timeout=EDIT_TIMEOUT)
                     self._last_push_had_files = False
@@ -5698,9 +5955,13 @@ class Dashboard(commands.Cog):
         # knows the real title, the download client knows it finished, and the
         # local ledger knows only that a job left the queue. Each fills what
         # the one before it cannot see.
+        # The modern look puts a show's episodes on one line, so it has room
+        # for more of them.
+        depth = min(60, self.recent_limit * 8) if self._modern \
+            else self.recent_limit
         done: List[Dict[str, Any]] = []
         results = await asyncio.gather(
-            *[c.imported(self.recent_limit) for c in self._arr if c.enabled],
+            *[c.imported(depth) for c in self._arr if c.enabled],
             return_exceptions=True)
         for result in results:
             if isinstance(result, Exception):
@@ -5719,7 +5980,7 @@ class Dashboard(commands.Cog):
             arr_enabled and self.recent_require_import)
         if use_fallbacks:
             try:
-                done.extend(await cog.get_history(self.recent_limit,
+                done.extend(await cog.get_history(depth,
                                                   self.recent_max_age_hours))
             except Exception as exc:                   # never break the loop
                 logger.warning("Recent downloads lookup failed: %s", exc)
@@ -5745,7 +6006,7 @@ class Dashboard(commands.Cog):
             seen.append(key)
             merged.append(item)
         merged.sort(key=lambda d: float(d.get("completed") or 0), reverse=True)
-        merged = merged[: self.recent_limit]
+        merged = merged[:depth]
 
         for item in merged:
             item["display"] = (cog.clean_name(item["name"])
@@ -5761,6 +6022,7 @@ class Dashboard(commands.Cog):
         if recent is None:
             return None, None
         done, note = recent
+        done = done[: self.recent_limit]
 
         # Signature over identity only. Sizes and names do not drift, so this
         # message edits when a job finishes and at no other time -- which is
@@ -6525,6 +6787,8 @@ class Dashboard(commands.Cog):
             )
         except Exception:
             return  # a probe failing is not an event
+        if activity is not None:
+            self._busy.note(len(activity.get("sessions") or []), time.time())
         try:
             signature = self._change_signature(activity, downloads)
         except Exception:

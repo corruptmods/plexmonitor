@@ -293,6 +293,18 @@ class TautulliClient:
             logger.debug("Poster fetch failed for %s: %s", img_path, exc)
             return None
 
+    # ----------------------------------------------------------------- history
+
+    async def get_plays(self, after: str) -> List[Dict[str, Any]]:
+        """Plays since a date (YYYY-MM-DD), one row for each. Resumed ones
+        stay apart: grouped, a film watched over two evenings would count as
+        running all the time between them."""
+        data = await self.call("get_history", after=after, grouping=0,
+                               include_activity=1, length=1000,
+                               order_column="date", order_dir="desc")
+        rows = data.get("data") if isinstance(data, dict) else data
+        return rows if isinstance(rows, list) else []
+
     # --------------------------------------------------------------- libraries
 
     async def get_libraries(self) -> List[Dict[str, Any]]:

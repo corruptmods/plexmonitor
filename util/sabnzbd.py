@@ -65,7 +65,10 @@ class SabnzbdClient(DownloadClient):
                 # "mb" is a number; "size" is already formatted text.
                 number(slot.get("mb"), -1) * 1024 * 1024,
                 status=word,
-                timeleft="" if word or timeleft == "0:00:00" else timeleft,
+                # A queued job's is how long until it is done, those ahead
+                # of it included.
+                timeleft="" if word not in ("", "queued")
+                or timeleft == "0:00:00" else timeleft,
                 category=slot.get("cat"))
             if not word and speed > 0 and timeleft == "0:00:00":
                 # Moving, with under a second to go. (With nothing moving,

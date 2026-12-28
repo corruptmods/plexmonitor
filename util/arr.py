@@ -88,6 +88,19 @@ def _format_size(value: Any) -> str:
     return ""
 
 
+def wide_art(images: Any) -> str:
+    """The public address of a title's wide artwork, or ""."""
+    for image in images if isinstance(images, list) else ():
+        if isinstance(image, dict) and image.get("coverType") == "fanart":
+            url = str(image.get("remoteUrl") or "")
+            if url.startswith(("https://", "http://")):
+                # TMDB's original can be many megabytes; an embed shows
+                # about 500 pixels.
+                return url.replace("image.tmdb.org/t/p/original/",
+                                   "image.tmdb.org/t/p/w1280/")
+    return ""
+
+
 class ArrClient:
     """One Radarr or Sonarr instance."""
 
@@ -103,6 +116,7 @@ class ArrClient:
         self._poster_cache: Optional[Dict[str, str]] = None
         self._poster_cache_at: Optional[float] = None
         self._poster_lock = asyncio.Lock()
+        self._wide: Dict[Any, str] = {}    # their id for a title -> artwork
 
     async def _get_session(self) -> aiohttp.ClientSession:
         async with self._lock:
@@ -187,6 +201,13 @@ class ArrClient:
                 return self._poster_cache or {}
             return self._index_posters(records, now)
 
+    async def wide_art_for(self, record_id: Any) -> str:
+        """The wide artwork of a title in this app's library, or ""."""
+        if record_id is None:
+            return ""
+        await self.poster_map()            # cached for hours
+        return self._wide.get(record_id, "")
+
     async def _fetch_library(self) -> Optional[List[Any]]:
         """Raw library records, or None on any failure. Never raises."""
         path = "/api/v3/movie" if self.kind == "radarr" else "/api/v3/series"
@@ -213,9 +234,13 @@ class ArrClient:
     def _index_posters(self, records, now: float) -> Dict[str, str]:
         """Build and cache the lookup map from raw library records."""
         out: Dict[str, str] = {}
+        wide: Dict[Any, str] = {}
         for record in (records or []):
             if not isinstance(record, dict):
                 continue
+            art = wide_art(record.get("images"))
+            if art and record.get("id") is not None:
+                wide[record["id"]] = art
             url = next((i.get("remoteUrl") for i in record.get("images") or []
                         if i.get("coverType") == "poster"
                         and i.get("remoteUrl")), None)
@@ -240,6 +265,7 @@ class ArrClient:
                     # ("Dune") resolve to the right poster.
                     out[f"{variant}{year}"] = url
         self._poster_cache = out
+        self._wide = wide
         self._poster_cache_at = now
         logger.info("%s poster map: %d titles", self.kind, len(out))
         return out
@@ -313,8 +339,13 @@ class ArrClient:
             event = record.get("eventType")
             if event not in (EVENT_IMPORTED, "downloadFolderImported"):
                 continue
+            what = "series" if self.kind == "sonarr" else "movie"
+            title = record.get(what)
             out.append({
                 "name": self._title(record),
+                "art": wide_art(title.get("images"))
+                if isinstance(title, dict) else "",
+                "title_id": record.get(f"{what}Id"),
                 "size": _format_size((record.get("data") or {}).get("size")),
                 "completed": _parse_time(record.get("date")),
                 "source": self.kind,

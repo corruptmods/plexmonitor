@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.3.1
+
+A cleaner dashboard. Everything it showed is still there.
+
+- **A graph of the last 24 hours**: how many streams ran at once, and the peak.
+  Tautulli's history fills it in; without Tautulli it fills up over the first
+  day.
+- **One icon per stream**: green for direct play, amber for transcoding, two
+  bars while paused.
+- **The latest addition's artwork** at the bottom, with its name above it. Like
+  the posters, it's loaded by its address and never uploaded.
+- **Episodes of one show share a line** under Completed Downloads, so the list
+  reaches further back.
+- **A bar only for downloads that are moving.** Waiting and paused ones get a
+  line each. Queued SABnzbd jobs now show their time left.
+- Numbers are on lines instead of in columns, which phones stacked into a long
+  list.
+- The status dot is the bot's own, to match the other icons. The coloured line
+  at the bottom is gone; it was the last picture the dashboard attached.
+- To hide the graph, set `panels.graph` to `false`; for the latest addition,
+  `recent_downloads.artwork`.
+
+The bot uploads 25 more emoji for the graph, once, in the first two minutes.
+`"look": "classic"` is unchanged.
+
 ## 1.3.0
 
 A new look.

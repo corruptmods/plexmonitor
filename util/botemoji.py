@@ -15,6 +15,9 @@ p<colour>1 and p<colour>2. They keep a small gap on purpose. A bar drawn as one 
 seams wherever two emoji meet, on any screen whose scale isn't a whole number,
 and no picture can prevent that; with gaps there is nothing to join up.
 
+The dashboard's graph is drawn the same way: each emoji is two columns of it,
+one for every pair of heights (pc00 to pc44).
+
 Names are short because Discord counts the whole <:name:id> tag towards the
 6000 characters a message may hold. Changing how one looks needs a new
 PREFIX, or the ones already uploaded would be kept.
@@ -25,7 +28,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import discord
 
@@ -51,9 +54,10 @@ SIZE = 96                       # as uploaded; Discord draws them at ~22px
 SCALE = 4                       # drawn this much bigger, then shrunk
 BAR = 0.36                      # the bar's height, as part of a tile
 GAP = 0.10                      # between two pills, likewise
-# Between two uploads. There are about a dozen, once, and nothing waits for
+CHART_LEVELS = 4                # heights of a graph column, besides empty
+# Between two uploads. There are a few dozen, once, and nothing waits for
 # them, so there is no reason to hurry Discord.
-UPLOAD_GAP = 2.0
+UPLOAD_GAP = 3.0
 RETRY_AFTER = 1800.0
 RETRIES = 5
 
@@ -114,14 +118,37 @@ def _dot(colour):
     return image
 
 
+def _columns(left: int, right: int):
+    """Two columns of the graph, side by side with even gaps, so any two of
+    these emoji line up."""
+    big = SIZE * SCALE
+    image = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    half, floor = big / 2, big * .97
+    for index, level in enumerate((left, right)):
+        height = big * (.10 + .19 * level)
+        x = half * index + half * .08
+        draw.rounded_rectangle(
+            [x, floor - height, x + half * .84, floor], radius=big * .07
+            if level else big * .05,
+            fill=(*COLOURS["g"], 255) if level else TRACK)
+    return image
+
+
 def _png(image) -> bytes:
     buffer = io.BytesIO()
     image.resize((SIZE, SIZE), Image.LANCZOS).save(buffer, "PNG")
     return buffer.getvalue()
 
 
+def chart_names() -> Dict[str, tuple]:
+    """The graph's emoji: name -> how to draw it."""
+    steps = range(CHART_LEVELS + 1)
+    return {f"{PREFIX}c{a}{b}": (_columns, a, b) for a in steps for b in steps}
+
+
 def names() -> Dict[str, tuple]:
-    """Every emoji the bot needs: name -> how to draw it."""
+    """The emoji for bars and icons: name -> how to draw it."""
     wanted: Dict[str, tuple] = {}
     wanted[f"{PREFIX}x0"] = (_tile, None, 0)
     for key, colour in COLOURS.items():
@@ -137,11 +164,14 @@ def names() -> Dict[str, tuple]:
 
 class BotEmoji:
     """Knows the bot's emoji once Discord has them. `ready` is False until
-    all of them are there: half a bar is worse than a plain one."""
+    all of them are there: half a bar is worse than a plain one. The graph's
+    are counted apart (`charts`), so an update that adds them doesn't take
+    the bars away until they are uploaded."""
 
     def __init__(self) -> None:
         self._tags: Dict[str, str] = {}
         self.ready = False
+        self.charts = False
 
     def tag(self, name: str) -> str:
         """`name` without the prefix -> "<:name:id>", or "" if not ready."""
@@ -154,6 +184,14 @@ class BotEmoji:
         full, half = divmod(filled(percent, tiles * 2), 2)
         return (self.tag(f"{colour}2") * full + self.tag(f"{colour}1") * half
                 + self.tag("x0") * (tiles - full - half))
+
+    def chart(self, heights: List[int]) -> str:
+        """A graph with one column per height (0 to CHART_LEVELS, an even
+        number of them), or "" if not ready."""
+        if not self.charts:
+            return ""
+        return "".join(self._tags.get(f"{PREFIX}c{a}{b}", "")
+                       for a, b in zip(heights[::2], heights[1::2]))
 
     async def sync(self, client: discord.Client) -> None:
         """Read the bot's emoji, and upload the ones it lacks. Never raises;
@@ -178,13 +216,15 @@ class BotEmoji:
                                else ", trying again later")
 
     async def _sync_once(self, client: discord.Client) -> bool:
-        wanted = names()
+        icons, charts = names(), chart_names()
+        wanted = {**icons, **charts}
         have = {e.name: str(e) for e in await client.fetch_application_emojis()
                 if e.name in wanted}
         missing = [name for name in wanted if name not in have]
         if missing:
-            logger.info("Uploading %d emoji for the bot's bars and icons "
-                        "(this happens once)", len(missing))
+            logger.info("Uploading %d emoji for the bot's bars, icons and "
+                        "graph (this happens once)", len(missing))
+        self._note(have, icons, charts)
         for index, name in enumerate(missing):
             if index:
                 await asyncio.sleep(UPLOAD_GAP)
@@ -193,11 +233,15 @@ class BotEmoji:
             made = await client.create_application_emoji(name=name,
                                                          image=image)
             have[name] = str(made)
-        self._tags = have
-        self.ready = True
+            self._note(have, icons, charts)
         logger.info("The bot's emoji are ready (%d, %d new)", len(have),
                     len(missing))
         return True
+
+    def _note(self, have, icons, charts) -> None:
+        self._tags = have
+        self.ready = all(name in have for name in icons)
+        self.charts = all(name in have for name in charts)
 
 
 def filled(percent: Any, steps: int) -> int:

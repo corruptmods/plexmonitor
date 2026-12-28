@@ -434,11 +434,11 @@ ignored with a warning in the log, and its defaults are used.
 
 | Value | Look |
 |---|---|
-| `modern` *(default)* | Coloured bars, the bot's own icons, compact stream cards, numbers without boxes |
+| `modern` *(default)* | Coloured bars, the bot's own icons, compact stream cards, a dashboard of plain lines with a 24-hour graph |
 | `classic` | The look before 1.3.0 |
 
 The modern look draws with emoji the bot itself owns. It uploads them once
-(about a dozen small pictures, slowly, in the background), then only uses them:
+(a few dozen small pictures, slowly, in the background), then only uses them:
 moving a bar is a text edit, with nothing attached. You can see them in the
 [Developer Portal](https://discord.com/developers/applications) under your
 app's **Emojis**. If one is deleted there, restart the bot and it's put back.
@@ -451,8 +451,19 @@ ordinary characters (▰▱). Both take effect on the next refresh.
 It decides its own layout. Only `classic` uses these: `field_style`,
 `section_titles`, `field_layout`, `stat_columns`, `stats_style`,
 `label_emoji_position`, `progress_bar`, and in `stream_cards` everything about
-the bar, the anchor image and `percent_position`. Custom emoji you set for
-`online`, `offline`, `playing` or `paused` are used in both.
+the bar, the anchor image, `width_strip` and `percent_position`, and in
+`recent_downloads` its `style` and `live_age`. Custom emoji you set for
+`playing` or `paused` are used in both; the ones for `online` and `offline`
+only in `classic`.
+
+Two parts of the modern dashboard can be turned off:
+
+- `panels.graph`: how many streams ran at once over the last 24 hours. It's
+  read from Tautulli's history when the bot starts, and kept in
+  `data/busy.json` from then on.
+- `recent_downloads.artwork`: the latest addition, with its artwork from Radarr
+  or Sonarr. A title without any shows its name alone, and
+  `stream_cards.artwork: "off"` leaves the picture out for all of them.
 
 ### Section headings
 
@@ -484,7 +495,8 @@ Every slot is configurable; set any to `""` to hide it.
 **Animated emoji.** Discord only *guarantees* custom and animated emoji render
 in an embed's **description** and **field values** — titles and field names can
 show the raw `<a:name:id>` tag depending on client. So the bot deliberately puts
-the status dot in the description, which is where an animated dot is safe:
+the status dot in the description, which is where an animated dot is safe (with
+`"look": "classic"`; the modern look has its own dot):
 
 ```json
 "online":  "<a:greendot:1234567890123456789>",

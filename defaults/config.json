@@ -62,6 +62,7 @@
         "transcode_count": false,
         "wan_lan": false,
         "episodes": true,
+        "graph": true,
         "live_row": true
     },
     "_emoji_help": [
@@ -219,6 +220,7 @@
         "live_age": false,
         "line_px": 410,
         "show_size": false,
+        "artwork": true,
         "require_import": true
     },
     "requests": {
